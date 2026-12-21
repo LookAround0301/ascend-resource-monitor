@@ -20,11 +20,11 @@
 
 | 位置 | 用途 |
 | --- | --- |
-| [A5 Skill](../skills/a5-reservation/SKILL.md) | 身份、连接、创建与查询的用户侧入口 |
-| [自动执行说明](../skills/a5-reservation/references/agent-loop.md) | 创建或绑定任务、会话推送及操作边界 |
-| [a5_client.py](../skills/a5-reservation/scripts/a5_client.py) | 登录、创建、查询、事件读取与开始／延长／结束；创建和动作分别保存幂等操作编号 |
-| [a5_push.py](../skills/a5-reservation/scripts/a5_push.py) | 事件流接收、重连、按确认推进游标、后台绑定及预约结束后退出 |
-| [a5_codex_desktop.py](../skills/a5-reservation/scripts/a5_codex_desktop.py) | 将事件送到授权的当前 Codex 桌面会话，并记录投递结果 |
+| [NPU 统一预约 Skill](../skills/npu-reservation/SKILL.md) | 身份、连接、创建与查询的用户侧入口 |
+| [自动执行说明](../skills/npu-reservation/references/agent-loop.md) | 创建或绑定任务、会话推送及操作边界 |
+| [reservation.py](../skills/npu-reservation/scripts/reservation.py) | 登录、创建、查询、事件读取与开始／延长／结束；创建和动作分别保存幂等操作编号 |
+| [push.py](../skills/npu-reservation/scripts/push.py) | 事件流接收、重连、按确认推进游标、后台绑定及预约结束后退出 |
+| [desktop.py](../skills/npu-reservation/scripts/desktop.py) | 将事件送到授权的当前 Codex 桌面会话，并记录投递结果 |
 | [queue_agent.py](../skills/ascend-resource-monitor/assets/runtime/queue_agent.py) | Agent 预约与动作事务、持久事件、到期和删除触发器 |
 | [queue_http.py](../skills/ascend-resource-monitor/assets/runtime/queue_http.py) | Agent HTTP 接口、带会话校验的事件流和到期事件采集 |
 | [queue_unified.py](../skills/ascend-resource-monitor/assets/runtime/queue_unified.py) | 队列状态、领取、延长、结束与调度规则 |
@@ -38,7 +38,7 @@
 - `agent_queue_events` 记录 `ready`、`active`、`due`、`ended`，按工号关联的账号和共同使用人过滤。`ready`、`active` 由数据库状态变更写入；`due` 按每次开始时间和申请时长去重，预约删除时也会补记到期事件；`ended` 在预约记录删除时产生。不要把事件当作当前状态，处理前重新查询。
 - `agent-stream` 使用已登录个人会话接收事件流；服务端检查持久事件并向连接中的接收器推送。接收器保存确认过的游标，重连时可补读。客户端不需要定期唤醒 Agent 查询预约。
 - Codex 桌面适配器通过当前桌面应用提供的工具向继承的当前会话发送消息，不得将未授权的其他会话当作目标。事件编号已确认时去重；发送结果不确定时保留待核查状态，不盲目重发。接收确认不代表 Agent 已处理。
-- `a5_push.py --codex-desktop --plan <绝对路径> --job <预约编号> --background` 继承当前会话身份，检查预约归属及桌面工具，启动后台接收并返回连接状态。计划应保存在用户私有目录，包含任务启动、识别、停止、输出和完成后处理方式。绑定时已到号或已在使用，应立即查询并按计划处理，不依赖新事件。
+- `reservation.py --pool a5 push --codex-desktop --plan <绝对路径> --job <预约编号> --background` 继承当前会话身份，检查预约归属及桌面工具，启动后台接收并返回连接状态。计划应保存在用户私有目录，包含任务启动、识别、停止、输出和完成后处理方式。绑定时已到号或已在使用，应立即查询并按计划处理，不依赖新事件。
 - 桌面适配器依赖 Codex 应用提供的本地插件及进程环境；升级或重启后可能需要在原会话重新绑定。电脑、接收程序或网络离线时无法保证及时操作，恢复后必须先检查预约和实际任务。
 
 ## 不可省略的业务边界
@@ -71,7 +71,7 @@ python -m unittest discover -s skills/ascend-resource-monitor/scripts/tests -p t
 
 2026-11-18 核对：小鲁班 `/A5预约` 插件只接入查询、私聊确认后的释放和延后，不支持自然语言创建预约。用户明确不接入该创建功能。平台普通聊天可能自行回复“已记录”，但未路由至插件的消息不会调用预约服务；不能将聊天确认当成预约成功。插件收到不支持的操作时明确私聊告知未提交、未占卡，HTTP 通用回执也标记 `Unsupported command; no reservation created`，不返回预约内容；受查询限流时仍保留该否定回执。实际新建请用网页或已配置的预约 Agent，以真实预约编号和开始日期为准。平台自然语言路由不受本服务控制，发布状态未确认的待办不得直接删除或重复发布。
 
-2026-11-17 已核对两组 A3 均开放 Agent 预约操作：101/103 和 139/140 各为独立双机队列，普通时长上限保持 120 分钟。`GET /a5-queue/api/state` 返回 `agent_reservations_enabled`，A3 客户端 `query` 保留该标志及普通时长、夜间起点，供调用方判断实际能力；旧服务缺少该字段不表示禁用。101/103 的 `night_read_only` 仅约束夜间交接时的容器停止，不是预约接口只读，也不关闭独立的无工号拦截。四机任务须分别在两队列预约，两个预约不保证同时成功或同时开始。连接、操作与共同使用人流程见 [A3 Skill](../skills/a3-reservation/SKILL.md)。
+2026-11-17 已核对两组 A3 均开放 Agent 预约操作：101/103 和 139/140 各为独立双机队列，普通时长上限保持 120 分钟。`GET /a5-queue/api/state` 返回 `agent_reservations_enabled`，A3 客户端 `query` 保留该标志及普通时长、夜间起点，供调用方判断实际能力；旧服务缺少该字段不表示禁用。101/103 的 `night_read_only` 仅约束夜间交接时的容器停止，不是预约接口只读，也不关闭独立的无工号拦截。四机任务须分别在两队列预约，两个预约不保证同时成功或同时开始。连接、操作与共同使用人流程见 [统一预约 Skill 的 A3 规则](../skills/npu-reservation/SKILL.md)。
 
 2026-11-17 按用户明确要求，四台 A3 设置 `guard.unknown_npu_processes=true`、`guard.unknown_npu_action="container"`：明确无工号的 NPU 进程经新鲜完整采集、实时 NPU 及 PID/容器实例复核后，停止所属整个 Docker 容器。模糊归属、采集失败和过期数据不触发，保护及白名单保留，宿主机进程不扩大处理。每个容器实例写入独立持久回执；停止超时后只核对实际状态，不重复请求；进程退出后也核对未确认回执。该记录不把容器永久列入拦截名单，重新启动且归属已正确的实例不因此被停。A5 默认 `process` 模式仍只处理对应进程，现场 A5 配置未修改。两组 A3 的 `container_guard.py`、`process_exporter.py` 有各自现场叠加版本，保留 101/103 的扩展账号和两组既有策略，不能用通用文件直接覆盖。
 

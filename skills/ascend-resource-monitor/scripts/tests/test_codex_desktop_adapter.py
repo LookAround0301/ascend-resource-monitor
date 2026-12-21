@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]/'a5-reservation/scripts'))
-import a5_codex_desktop as adapter
+sys.path.insert(0,str(Path(__file__).resolve().parents[3]/'npu-reservation/scripts'))
+import desktop as adapter
 
 
 class FakeRpc:
@@ -27,17 +27,16 @@ class DesktopAdapterTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
         self.plan=self.root/'plan.txt';self.plan.write_text('test plan',encoding='utf-8')
         self.session='test-session';self.job='a'*32
-        self.event={'job':self.job,'session':self.session,'state':'ready',
+        self.event={'pool':'a5','job':self.job,'session':self.session,'state':'ready',
                     'event_id':self.job+':1','plan':str(self.plan)}
         FakeRpc.sent=[];FakeRpc.fail=False
-        self.env=patch.dict(os.environ,{'CODEX_THREAD_ID':self.session});self.env.start()
-        self.root_patch=patch.object(adapter,'ROOT',self.root);self.root_patch.start()
+        self.env=patch.dict(os.environ,{'CODEX_THREAD_ID':self.session,'A5_RESERVATION_HOME':str(self.root)});self.env.start()
         self.rpc_patch=patch.object(adapter,'Rpc',FakeRpc);self.rpc_patch.start()
     def tearDown(self):
-        self.rpc_patch.stop();self.root_patch.stop();self.env.stop();self.temp.cleanup()
+        self.rpc_patch.stop();self.env.stop();self.temp.cleanup()
     def run_adapter(self,event=None):
         output=io.StringIO()
-        with patch.object(sys,'argv',['a5_codex_desktop.py']),patch.object(sys,'stdin',io.StringIO(json.dumps(event or self.event))),patch.object(sys,'stdout',output):
+        with patch.object(sys,'argv',['desktop.py','a5']),patch.object(sys,'stdin',io.StringIO(json.dumps(event or self.event))),patch.object(sys,'stdout',output):
             adapter.main()
         return json.loads(output.getvalue())
     def test_success_is_deduplicated_and_scoped_to_current_thread(self):

@@ -18,7 +18,7 @@ class AgentHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.temp=tempfile.TemporaryDirectory()
         async def identity(request):return {'admin':False}
         async def forbidden(*args,**kwargs):raise AssertionError('No host control')
-        cfg={'nodes':{'A5-118':{},'A5-124':{}},'audit_log':str(Path(self.temp.name)/'audit'),
+        cfg={'nodes':{'A5-111':{},'A5-116':{}},'audit_log':str(Path(self.temp.name)/'audit'),
              'task_queue':{'database':str(Path(self.temp.name)/'queue.db'),'unified_queue':True,'agent_reservations_enabled':True,'timezone':'Asia/Shanghai'}}
         self.settings=cfg['task_queue']
         self.app=web.Application();self.store=install_queue(self.app,cfg,identity,forbidden,forbidden)
@@ -43,9 +43,9 @@ class AgentHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def test_morning_policy_blocks_new_agent_appointments_only(self):
         self.settings['agent_morning_booking_block']=True
         self.assertEqual((await self.post('login',{'employee':'a00000001','name':'User One'})).status,200)
-        request={'purpose':'Fixture','machine':'A5-118','cards':1,'requested_seconds':1800}
+        request={'purpose':'Fixture','machine':'A5-111','cards':1,'requested_seconds':1800}
         before={'operation':secrets.token_hex(16),'request':request}
-        later={'operation':secrets.token_hex(16),'request':{**request,'machine':'A5-124'}}
+        later={'operation':secrets.token_hex(16),'request':{**request,'machine':'A5-116'}}
         # This fixture uses China time as the queue timezone.
         china=timezone(timedelta(hours=8))
         def at(hour,minute=0,second=0):
@@ -143,11 +143,11 @@ class AgentHTTPTests(unittest.IsolatedAsyncioTestCase):
             ' sys.exit(1)\n'
             'print(json.dumps({"accepted":True,"event_id":event["event_id"]}))\n',encoding='utf-8')
         config=root/'adapter.json';config.write_text(json.dumps([sys.executable,str(adapter)]),encoding='utf-8')
-        scripts=Path(__file__).resolve().parents[3]/'a5-reservation/scripts'
+        scripts=Path(__file__).resolve().parents[3]/'npu-reservation/scripts'
         env={**os.environ,'A5_RESERVATION_HOME':str(root/'client'),'PYTHONUTF8':'1',
              'A5_EMPLOYEE':'a00000001','A5_NAME':'User One','A5_QUEUE_URL':str(self.server.make_url('')).rstrip('/')}
         async def start():
-            return await asyncio.create_subprocess_exec(sys.executable,str(scripts/'a5_push.py'),
+            return await asyncio.create_subprocess_exec(sys.executable,str(scripts/'reservation.py'),'--pool','a5','push',
                 '--job',job,'--session','fixture-session','--adapter',str(config),env=env,
                 stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
         async def wait_count(count):
@@ -197,10 +197,10 @@ class AgentHTTPTests(unittest.IsolatedAsyncioTestCase):
             'with Path('+repr(str(received))+').open("a",encoding="utf-8") as f:f.write(json.dumps(e)+"\\n")\n'
             'print(json.dumps({"accepted":True,"event_id":e["event_id"]}))\n',encoding='utf-8')
         config=root/'bg-adapter.json';config.write_text(json.dumps([sys.executable,str(adapter)]),encoding='utf-8')
-        script=Path(__file__).resolve().parents[3]/'a5-reservation/scripts/a5_push.py'
+        script=Path(__file__).resolve().parents[3]/'npu-reservation/scripts/reservation.py'
         env={**os.environ,'A5_RESERVATION_HOME':str(root/'bg-client'),'PYTHONUTF8':'1',
              'A5_EMPLOYEE':'a00000001','A5_NAME':'User One','A5_QUEUE_URL':str(self.server.make_url('')).rstrip('/')}
-        process=await asyncio.create_subprocess_exec(sys.executable,str(script),'--job',job,'--session','bg-session',
+        process=await asyncio.create_subprocess_exec(sys.executable,str(script),'--pool','a5','push','--job',job,'--session','bg-session',
             '--adapter',str(config),'--background',env=env,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
         out,err=await process.communicate();self.assertEqual(process.returncode,0,err.decode())
         self.assertTrue(json.loads(out)['started']);self.assertTrue(json.loads(out)['connected'])
@@ -226,10 +226,10 @@ class AgentHTTPTests(unittest.IsolatedAsyncioTestCase):
         else:self.fail('background listener did not stop after reservation end')
 
     async def test_skill_client_create_and_retry_real_http(self):
-        script=Path(__file__).resolve().parents[3]/'a5-reservation/scripts/a5_client.py'
+        script=Path(__file__).resolve().parents[3]/'npu-reservation/scripts/reservation.py'
         env={**os.environ,'A5_RESERVATION_HOME':str(Path(self.temp.name)/'client'),'PYTHONUTF8':'1'}
         async def run(*args):
-            p=await asyncio.create_subprocess_exec(sys.executable,str(script),*args,env=env,
+            p=await asyncio.create_subprocess_exec(sys.executable,str(script),'--pool','a5',*args,env=env,
                      stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
             out,err=await p.communicate();self.assertEqual(p.returncode,0,err.decode())
             return out.decode()

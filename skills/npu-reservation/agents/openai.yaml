@@ -1,0 +1,4 @@
+interface:
+  display_name: "NPU 统一预约"
+  short_description: "统一查询和管理 A3、A5、K3.1 预约、共同使用人及到号推送"
+  default_prompt: "用 $npu-reservation 查看我在各个资源池的预约和排队情况。"

@@ -126,11 +126,11 @@ class A3AgentHTTPTests(unittest.IsolatedAsyncioTestCase):
             ' sys.exit(1)\n'
             'print(json.dumps({"accepted":True,"event_id":event["event_id"]}))\n',encoding='utf-8')
         config=root/'adapter.json';config.write_text(json.dumps([sys.executable,str(adapter)]),encoding='utf-8')
-        scripts=Path(__file__).resolve().parents[3]/'a3-reservation/scripts'
+        scripts=Path(__file__).resolve().parents[3]/'npu-reservation/scripts'
         env={**os.environ,'A3_RESERVATION_HOME':str(root/'client'),'PYTHONUTF8':'1',
              'A3_EMPLOYEE':'a00000001','A3_NAME':'User One','A3_QUEUE_URL':str(self.server.make_url('')).rstrip('/')}
         async def start():
-            return await asyncio.create_subprocess_exec(sys.executable,str(scripts/'a3_push.py'),
+            return await asyncio.create_subprocess_exec(sys.executable,str(scripts/'reservation.py'),'--pool','a3-101','push',
                 '--job',job,'--session','fixture-session','--adapter',str(config),env=env,
                 stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
         async def wait_count(count):
@@ -180,10 +180,10 @@ class A3AgentHTTPTests(unittest.IsolatedAsyncioTestCase):
             'with Path('+repr(str(received))+').open("a",encoding="utf-8") as f:f.write(json.dumps(e)+"\\n")\n'
             'print(json.dumps({"accepted":True,"event_id":e["event_id"]}))\n',encoding='utf-8')
         config=root/'bg-adapter.json';config.write_text(json.dumps([sys.executable,str(adapter)]),encoding='utf-8')
-        script=Path(__file__).resolve().parents[3]/'a3-reservation/scripts/a3_push.py'
+        script=Path(__file__).resolve().parents[3]/'npu-reservation/scripts/reservation.py'
         env={**os.environ,'A3_RESERVATION_HOME':str(root/'bg-client'),'PYTHONUTF8':'1',
              'A3_EMPLOYEE':'a00000001','A3_NAME':'User One','A3_QUEUE_URL':str(self.server.make_url('')).rstrip('/')}
-        process=await asyncio.create_subprocess_exec(sys.executable,str(script),'--job',job,'--session','bg-session',
+        process=await asyncio.create_subprocess_exec(sys.executable,str(script),'--pool','a3-101','push','--job',job,'--session','bg-session',
             '--adapter',str(config),'--background',env=env,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
         out,err=await process.communicate();self.assertEqual(process.returncode,0,err.decode())
         self.assertTrue(json.loads(out)['started']);self.assertTrue(json.loads(out)['connected'])
@@ -209,10 +209,10 @@ class A3AgentHTTPTests(unittest.IsolatedAsyncioTestCase):
         else:self.fail('background listener did not stop after reservation end')
 
     async def test_skill_client_create_and_retry_real_http(self):
-        script=Path(__file__).resolve().parents[3]/'a3-reservation/scripts/a3_client.py'
+        script=Path(__file__).resolve().parents[3]/'npu-reservation/scripts/reservation.py'
         env={**os.environ,'A3_RESERVATION_HOME':str(Path(self.temp.name)/'client'),'PYTHONUTF8':'1'}
         async def run(*args):
-            p=await asyncio.create_subprocess_exec(sys.executable,str(script),*args,env=env,
+            p=await asyncio.create_subprocess_exec(sys.executable,str(script),'--pool','a3-101',*args,env=env,
                      stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
             out,err=await p.communicate();self.assertEqual(p.returncode,0,err.decode())
             return out.decode()

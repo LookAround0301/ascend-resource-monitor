@@ -28,10 +28,10 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
         async def identity(request):return {'admin':request.headers.get('Authorization')=='fixture-admin','user':{'id':1,'login':'admin'}}
         self.admin=False
         async def admin(request):raise AssertionError('No admin operation expected')
-        cfg={'nodes':{'a':{},'b':{}},'audit_log':str(Path(self.temp.name)/'audit.jsonl'),
+        cfg={'nodes':{'A5-111':{},'A5-116':{}},'audit_log':str(Path(self.temp.name)/'audit.jsonl'),
              'task_queue':{'database':str(Path(self.temp.name)/'queue.db'),'unified_queue':True}}
-        self.roster={'a':[{'employee':'u12345679','name':'Other'}],
-                     'b':[{'employee':'u12345679','name':'Other'}]}
+        self.roster={'A5-111':[{'employee':'u12345679','name':'Other'}],
+                     'A5-116':[{'employee':'u12345679','name':'Other'}]}
         async def node_agent(node,path,data=None):
             if path!='/roster' or self.roster[node] is None:raise RuntimeError('roster unavailable')
             return {'node':node,'people':self.roster[node]}
@@ -57,7 +57,7 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
         return await r.json()
 
     async def enqueue(self):
-        return (await self.post('enqueue',{'purpose':'测试预约','machine':'a','cards':8,'requested_seconds':3600,'notifications_ready':True}))['job']
+        return (await self.post('enqueue',{'purpose':'测试预约','machine':'A5-111','cards':8,'requested_seconds':3600,'notifications_ready':True}))['job']
 
     async def test_passwordless_login_preserves_jobs_and_admin_checks(self):
         job=await self.enqueue()
@@ -139,7 +139,7 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
         day=datetime.fromtimestamp(self.now,timezone.utc).date()+timedelta(days=1)
         start=datetime.combine(day,datetime.min.time(),timezone.utc).replace(hour=20).timestamp()
         self.clock.return_value=start-3600
-        payload={'purpose':'测试预约','machine':'a','cards':8,'requested_seconds':13*3600,'notifications_ready':True,
+        payload={'purpose':'测试预约','machine':'A5-111','cards':8,'requested_seconds':13*3600,'notifications_ready':True,
                  'night':True,'not_before':start}
         await self.post('enqueue',payload)
         error=await self.post('enqueue',{**payload,'requested_seconds':13*3600+300},400)
@@ -149,7 +149,7 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
         day=datetime.fromtimestamp(self.now,timezone.utc).date()+timedelta(days=1)
         start=datetime.combine(day,datetime.min.time(),timezone.utc).replace(hour=21).timestamp()
         self.clock.return_value=start-3600
-        payload={'purpose':'测试预约','machine':'a','cards':8,'requested_seconds':13*3600,'notifications_ready':True,
+        payload={'purpose':'测试预约','machine':'A5-111','cards':8,'requested_seconds':13*3600,'notifications_ready':True,
                  'night':True,'not_before':start}
         job=(await self.post('enqueue',payload))['job']
         row=next(r for r in (await self.state())['tasks'] if r['id']==job)
@@ -161,7 +161,7 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
         day=datetime.fromtimestamp(self.now,timezone.utc).date()+timedelta(days=1)
         start=datetime.combine(day,datetime.min.time(),timezone.utc).replace(hour=20).timestamp()
         self.clock.return_value=start-3600
-        job=(await self.post('enqueue',{'purpose':'测试预约','machine':'a','cards':8,'requested_seconds':13*3600,
+        job=(await self.post('enqueue',{'purpose':'测试预约','machine':'A5-111','cards':8,'requested_seconds':13*3600,
                                       'notifications_ready':True,'night':True,'not_before':start}))['job']
         self.clock.return_value=start
         original=next(r for r in (await self.state())['tasks'] if r['id']==job)
@@ -176,7 +176,7 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
         day=datetime.fromtimestamp(self.now,timezone.utc).date()+timedelta(days=1)
         start=datetime.combine(day,datetime.min.time(),timezone.utc).replace(hour=20).timestamp()
         self.clock.return_value=start-3600
-        night=(await self.post('enqueue',{'purpose':'测试预约','machine':'a','cards':8,'requested_seconds':8*3600,
+        night=(await self.post('enqueue',{'purpose':'测试预约','machine':'A5-111','cards':8,'requested_seconds':8*3600,
             'notifications_ready':True,'night':True,'not_before':start}))['job']
         self.clock.return_value=start
         self.assertEqual(next(r for r in (await self.state())['tasks'] if r['id']==night)['state'],'active')
@@ -208,12 +208,12 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_skill_manages_shared_people_via_real_http(self):
         job=await self.enqueue()
-        script=Path(__file__).resolve().parents[3]/'a5-reservation/scripts/a5_client.py'
+        script=Path(__file__).resolve().parents[3]/'npu-reservation/scripts/reservation.py'
         env={**os.environ,'A5_RESERVATION_HOME':str(Path(self.temp.name)/'agent'),
              'A5_EMPLOYEE':'u12345678','A5_NAME':'Fixture','PYTHONUTF8':'1',
              'A5_QUEUE_URL':str(self.client.make_url('')).rstrip('/')}
         async def run(*args,expected=0):
-            p=await asyncio.create_subprocess_exec(sys.executable,str(script),*args,env=env,
+            p=await asyncio.create_subprocess_exec(sys.executable,str(script),'--pool','a5',*args,env=env,
                 stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
             out,err=await p.communicate();self.assertEqual(p.returncode,expected,err.decode())
             return json.loads(out) if out else err.decode()
@@ -245,10 +245,10 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
         payload={'job':job,'employee':'u12345679','change':'add','confirmed':True,'confirmed_name':'Other'}
         await self.post('unified-allowed',{**payload,'employee':'u99999999'},404)
         await self.post('unified-allowed',{**payload,'confirmed_name':'Wrong'},409)
-        self.roster['b'][0]['name']='Different'
+        self.roster['A5-116'][0]['name']='Different'
         await self.post('unified-allowed-lookup',{'job':job,'employee':'u12345679'},409)
         await self.post('unified-allowed',payload,409)
-        self.roster['b']=None
+        self.roster['A5-116']=None
         await self.post('unified-allowed',payload,503)
         self.assertEqual((await self.state())['tasks'][0]['allowed_employees'],[])
 
@@ -256,9 +256,9 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
         job=await self.enqueue()
         await self.post('unified-allowed',{'job':job,'employee':'u12345679','change':'add','confirmed':True,'confirmed_name':'Other'})
         self.assertEqual(await self.post('unified-allowed-names',{'job':job}),{'names':{'u12345679':'Other'}})
-        self.roster['b'][0]['name']='Changed'
+        self.roster['A5-116'][0]['name']='Changed'
         self.assertEqual(await self.post('unified-allowed-names',{'job':job}),{'names':{}})
-        self.roster['b']=None
+        self.roster['A5-116']=None
         await self.post('unified-allowed-names',{'job':job},503)
         self.assertEqual((await self.state())['tasks'][0]['allowed_employees'],['u12345679'])
         self.token=self.store.register('u99999999','Another','test-password-only')
@@ -267,9 +267,9 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_allowed_search_finds_only_consistent_whitelist_entries_for_owner(self):
         job=await self.enqueue()
-        self.roster['a'] += [{'employee':'u33345670','name':'Same'}, {'employee':'u33345671','name':'Only A'},
+        self.roster['A5-111'] += [{'employee':'u33345670','name':'Same'}, {'employee':'u33345671','name':'Only A'},
                              {'employee':'u33345672','name':'Different A'}]
-        self.roster['b'] += [{'employee':'u33345670','name':'Same'}, {'employee':'u33345672','name':'Different B'}]
+        self.roster['A5-116'] += [{'employee':'u33345670','name':'Same'}, {'employee':'u33345672','name':'Different B'}]
         result=await self.post('unified-allowed-search',{'job':job,'query':'4567'})
         self.assertEqual(result['people'],[{'employee':'u12345679','name':'Other'}, {'employee':'u33345670','name':'Same'}])
         await self.post('unified-allowed-search',{'job':job,'query':'45'},400)
@@ -281,18 +281,18 @@ class ClaimHTTPTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_allowed_search_caps_results_and_fails_closed_on_missing_roster(self):
         job=await self.enqueue()
-        self.roster['a']=[{'employee':'u777%05d'%i,'name':'Person'} for i in range(12)]
-        self.roster['b']=list(self.roster['a'])
+        self.roster['A5-111']=[{'employee':'u777%05d'%i,'name':'Person'} for i in range(12)]
+        self.roster['A5-116']=list(self.roster['A5-111'])
         result=await self.post('unified-allowed-search',{'job':job,'query':'U777'})
         self.assertEqual(len(result['people']),8)
-        self.roster['b']=None
+        self.roster['A5-116']=None
         await self.post('unified-allowed-search',{'job':job,'query':'777'},503)
 
     async def test_allowed_search_matches_names_and_preserves_roster_consistency(self):
         job=await self.enqueue()
-        self.roster['a'] += [{'employee':'u33345670','name':'张小明'}, {'employee':'u33345671','name':'张小华'},
+        self.roster['A5-111'] += [{'employee':'u33345670','name':'张小明'}, {'employee':'u33345671','name':'张小华'},
                              {'employee':'u33345672','name':'张小刚'}, {'employee':'u33345673','name':'Alice Smith'}]
-        self.roster['b'] += [{'employee':'u33345670','name':'张小明'}, {'employee':'u33345671','name':'张小华'},
+        self.roster['A5-116'] += [{'employee':'u33345670','name':'张小明'}, {'employee':'u33345671','name':'张小华'},
                              {'employee':'u33345672','name':'张小勇'}, {'employee':'u33345673','name':'Alice Smith'}]
         result=await self.post('unified-allowed-search',{'job':job,'query':'张小'})
         self.assertEqual(result['people'],[{'employee':'u33345670','name':'张小明'}, {'employee':'u33345671','name':'张小华'}])

@@ -12,7 +12,9 @@
 
 夜间跨日登记截止支持按部署配置到分钟，例如 `night_carryover_cutoff_hour: 9.5` 表示配置时区的 09:30，只释放登记。`missed_claim_limit: 3` 可按部署启用“累计三次未开始后取消预约”；默认不启用。消息服务和群通知也需单独配置，不会随监控部署自动开放。
 
-A5 还可选用 [Agent 预约 Skill](skills/a5-reservation/SKILL.md)，通过用户配置的工号和姓名创建、查询及操作预约，并可将预约事件推送给绑定的 Codex 桌面会话。真实业务任务的自动启动、续期与释放仍需按环境验证，Claude 会话适配尚未完成。接口需由部署管理员启用并配置服务端通知；账号为自报身份，接口不提供独立身份验证。代码、测试和接手边界见 [A5 Agent 预约交接](docs/a5-agent-handoff.zh.md)。
+A5、A3 两组队列和 K3.1 八机池共用 [NPU 统一预约 Skill](skills/npu-reservation/SKILL.md)，通过用户配置的工号和姓名创建、查询及操作预约，并可将预约事件推送给绑定的 Codex 桌面会话。真实业务任务的自动启动、续期与释放仍需按环境验证，Claude 会话适配尚未完成。接口需由部署管理员启用并配置服务端通知；账号为自报身份，接口不提供独立身份验证。代码、测试和接手边界见 [A5 Agent 预约交接](docs/a5-agent-handoff.zh.md)。
+
+安装时复制整个 `skills/npu-reservation` 目录。原 A3、A5 和八机池配置及操作记录保留在用户目录。用 `python skills/npu-reservation/scripts/reservation.py --pool all query` 汇总各队列，单队列操作选择 `a5`、`a3-101`、`a3-139` 或 `k31`。旧的分池 Skill 可在完成迁移后移出技能目录。离线验证运行 `python tools/check_reservations.py`，仅连接本机模拟服务。
 
 ## 能看到什么
 
