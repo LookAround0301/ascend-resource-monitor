@@ -9,16 +9,18 @@ from zoneinfo import ZoneInfo
 
 from control_common import ControlError
 from queue_planner import plan
+from node_unavailability import NodeUnavailability
 
 
 class UnifiedQueue:
-    def __init__(self, store, nodes, buffer_seconds=600, timezone='UTC', daily_reset=False, cards_per_node=8, strict_nights=False, overtime_control=False, normal_priority=False, normal_max_seconds=7200, night_carryover_cutoff_hour=None, missed_claim_limit=0, midnight_separation=False, normal_reservation_limit=5):
+    def __init__(self, store, nodes, buffer_seconds=600, timezone='UTC', daily_reset=False, cards_per_node=8, strict_nights=False, overtime_control=False, normal_priority=False, normal_max_seconds=7200, night_carryover_cutoff_hour=None, missed_claim_limit=0, midnight_separation=False, normal_reservation_limit=5, node_unavailability=None, normal_enqueue_daytime_only=False):
         self.store = store
         self.timezone = dt_timezone.utc if timezone == 'UTC' else ZoneInfo(timezone)
         self.daily_reset = daily_reset
         self.strict_nights = strict_nights
         self.overtime_control = bool(strict_nights and (overtime_control or normal_priority))
         self.midnight_separation = bool(midnight_separation and strict_nights)
+        self.normal_enqueue_daytime_only = bool(normal_enqueue_daytime_only and self.midnight_separation)
         self.normal_priority = bool(strict_nights and normal_priority and not self.midnight_separation)
         if midnight_separation and (not strict_nights or not self.overtime_control or night_carryover_cutoff_hour != 9):
             raise ValueError('midnight separation requires strict nights, overtime control and a 09:00 night cutoff')
@@ -42,9 +44,12 @@ class UnifiedQueue:
         self.nodes = {node: list(range(self.capacity)) for node in nodes}
         if len(self.nodes) != 2:
             raise ValueError('unified queue requires exactly two nodes')
+        self.unavailability = NodeUnavailability(self.nodes, node_unavailability, timezone)
         self.buffer = buffer_seconds
         with store.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS unified_user_preferences (account TEXT PRIMARY KEY, default_avoid_slots TEXT NOT NULL)')
+            if 'avoid_full_duration' not in {row['name'] for row in db.execute('PRAGMA table_info(unified_user_preferences)')}:
+                db.execute('ALTER TABLE unified_user_preferences ADD COLUMN avoid_full_duration INTEGER NOT NULL DEFAULT 0')
             db.execute('''CREATE TABLE IF NOT EXISTS unified_tasks (
                 id TEXT PRIMARY KEY, account TEXT NOT NULL, title TEXT NOT NULL,
                 state TEXT NOT NULL, created REAL NOT NULL, activated REAL, finished REAL,
@@ -70,6 +75,7 @@ class UnifiedQueue:
                                      ('missed_claims', 'INTEGER NOT NULL DEFAULT 0'),
                                      ('allowed_employees', "TEXT NOT NULL DEFAULT '[]'"),
                                      ('avoid_slots', "TEXT NOT NULL DEFAULT '[]'"),
+                                     ('avoid_full_duration', 'INTEGER NOT NULL DEFAULT 0'),
                                      ('backfill_min_seconds', 'INTEGER NOT NULL DEFAULT 0'),
                                      ('backfill_end_before', 'REAL NOT NULL DEFAULT 0'),
                                      ('backfill_no_buffer', 'INTEGER NOT NULL DEFAULT 0'),
@@ -175,7 +181,22 @@ class UnifiedQueue:
         original=row.get('night_requested_start') or row['not_before']
         nine=row.get('finish_before') or self.night_cutoff(original-0.001)
         local=datetime.fromtimestamp(nine,self.timezone)
-        return datetime.combine(local.date(),daytime(int(self.night_carryover_cutoff_hour), int(self.night_carryover_cutoff_hour * 60) % 60),self.timezone).timestamp()
+        end=datetime.combine(local.date(),daytime(int(self.night_carryover_cutoff_hour), int(self.night_carryover_cutoff_hour * 60) % 60),self.timezone).timestamp()
+        allocation=row.get('allocations',{})
+        if isinstance(allocation,str):allocation=json.loads(allocation)
+        return self.unavailability.cutoff(allocation,original,end)
+
+    def unavailable_reservations(self, start, end):
+        return [{'start':w['start'],'end':w['end'],'allocations':{w['node']:self.nodes[w['node']]}}
+                for w in self.unavailability.intervals(start,end)]
+
+    def fit_node_duration(self, start, seconds, resources):
+        if not start:return seconds
+        _,dual,fixed=resources
+        nodes=self.nodes if dual else [fixed] if fixed else []
+        seconds=min(seconds,math.floor(self.unavailability.cutoff(nodes,start,start+seconds)-start))
+        if seconds<60:raise ControlError(409,'所选机器处于借用时段，请调整机器或开始时间')
+        return seconds
 
     def normal_two_am(self, created):
         local = datetime.fromtimestamp(created, self.timezone)
@@ -209,14 +230,32 @@ class UnifiedQueue:
             with self.store.db() as db:
                 row=db.execute('SELECT default_avoid_slots FROM unified_user_preferences WHERE account=?',(user['id'],)).fetchone()
             if row is not None:return self.validate_avoid_slots(json.loads(row[0]))
-        return [24,25,26,27,35,36,37,38]
+        return [24,25,26,27,35,36,37,44,45,46,47]
 
-    def set_default_avoid_slots(self,user,slots):
+    def default_avoid_full_duration(self,user):
+        if user and user.get('id'):
+            with self.store.db() as db:
+                row=db.execute('SELECT avoid_full_duration FROM unified_user_preferences WHERE account=?',(user['id'],)).fetchone()
+            if row is not None:return bool(row[0])
+        return False
+
+    @staticmethod
+    def validate_avoid_full_duration(value):
+        if type(value) is not bool:raise ControlError(400,'请选择有效的避开范围')
+        return value
+
+    def save_avoid_preference(self,db,user,slots,whole):
+        db.execute('INSERT INTO unified_user_preferences(account,default_avoid_slots,avoid_full_duration) VALUES (?,?,?) '
+                   'ON CONFLICT(account) DO UPDATE SET default_avoid_slots=excluded.default_avoid_slots,avoid_full_duration=excluded.avoid_full_duration',
+                   (user['id'],json.dumps(slots),int(whole)))
+
+    def set_default_avoid_slots(self,user,slots,whole=None):
         if not self.strict_nights:raise ControlError(400,'当前部署不支持避开时段')
         if not user or not user.get('id'):raise ControlError(401,'请先登录个人账号')
         slots=self.validate_avoid_slots(slots)
+        whole=self.default_avoid_full_duration(user) if whole is None else self.validate_avoid_full_duration(whole)
         with self.store.db() as db:
-            db.execute('INSERT INTO unified_user_preferences(account,default_avoid_slots) VALUES (?,?) ON CONFLICT(account) DO UPDATE SET default_avoid_slots=excluded.default_avoid_slots',(user['id'],json.dumps(slots)))
+            self.save_avoid_preference(db,user,slots,whole)
         return slots
 
     def avoid_windows(self, slots, now):
@@ -224,6 +263,21 @@ class UnifiedQueue:
         return [(datetime.combine(day+timedelta(days=offset),daytime(slot//2,(slot%2)*30),self.timezone).timestamp(),
                  datetime.combine(day+timedelta(days=offset),daytime(slot//2,(slot%2)*30),self.timezone).timestamp()+1800)
                 for offset in range(-1,3) for slot in slots]
+
+    def normal_release_deadline(self,row):
+        activated=row['activated']
+        deadline=row['activated']+row['requested_seconds']+600
+        reason='overtime'
+        if self.normal_priority or self.midnight_separation:
+            cutoff=self.normal_night_end(activated)
+            if cutoff<deadline:deadline,reason=cutoff,'cutoff'
+        if 'avoid_full_duration' in row.keys() and row['avoid_full_duration']:
+            slots=row['avoid_slots']
+            if isinstance(slots,str):slots=json.loads(slots)
+            cutoff=min((start for start,_ in self.avoid_windows(slots,activated)
+                        if start>=activated),default=math.inf)
+            if cutoff<deadline:deadline,reason=cutoff,'avoid-cutoff'
+        return deadline,reason
 
     def night_windows(self, now):
         day = datetime.fromtimestamp(now, self.timezone).date()
@@ -298,7 +352,7 @@ class UnifiedQueue:
                      'allocations':json.loads(row['allocations'])}
                     for row in db.execute('SELECT * FROM unified_overtime_releases WHERE released_at>?',(time.time()-7*86400,))]
 
-    def alerts(self, rows, user, now, reset, blocked, dependent, joint):
+    def alerts(self, rows, user, now, reset, blocked, dependent, joint, extended):
         result = []
         if reset and (reset['count'] or reset.get('cancelled_nights')) and 0 <= now-reset['at'] < 600:
             message=('上午 9 点已清理上一普通时段的预约；夜间暂停期间新提交的普通预约已保留，过期夜间预约按规则结束登记。'
@@ -319,14 +373,12 @@ class UnifiedQueue:
                 start=datetime.fromtimestamp(row['not_before'],self.timezone).strftime('%m-%d %H:%M')
                 result.append({'id':'night-rescheduled:'+row['id']+':'+str(row['night_rescheduled_at']),
                                'kind':'night-rescheduled','message':'普通任务优先，夜间预约已顺延至 '+start+'；请查看页面并调整任务启动时间。'})
-            if self.overtime_control and row['state']=='active' and not row['not_before'] and row['extension_at']:
-                occupied=set(json.loads(row['allocations']))
-                waiting=next((r for r in rows if r['state']=='queued' and not r['not_before']
-                              and (r['dual'] or not r['fixed_node'] or r['fixed_node'] in occupied)),None)
-                if waiting and (waiting['account']==user['id'] or user.get('employee','') in json.loads(waiting['allowed_employees'])):
-                    total=('至少 ' if not row['extension_total_complete'] else '')+str(row['extension_total_minutes'])
-                    result.append({'id':'usage-extended:'+row['id']+':'+str(row['extension_at']),
-                                   'kind':'extended-next','message':row['name']+'（'+row['employee']+'）累计延长使用 '+total+' 分钟；请查看更新后的预计开始时间。'})
+            waiters=extended.get(row['id'],())
+            if any(waiter['account']==user['id'] or user.get('employee','') in json.loads(waiter['allowed_employees'])
+                   for waiter in waiters):
+                total=('至少 ' if not row['extension_total_complete'] else '')+str(row['extension_total_minutes'])
+                result.append({'id':'usage-extended:'+row['id']+':'+str(row['extension_at']),
+                               'kind':'extended-next','message':row['name']+'（'+row['employee']+'）累计延长使用 '+total+' 分钟；请查看更新后的预计开始时间。'})
             if row['state']!='active' or not row['activated'] or now < row['activated']+row['requested_seconds']:
                 continue
             label=row['name']+'（'+row['employee']+'）'
@@ -374,7 +426,8 @@ class UnifiedQueue:
                     (self.strict_nights and not row['not_before'] and any(a<=now<b for a,b in self.avoid_windows(json.loads(row['avoid_slots']),now))) or
                     (not row['not_before'] and self.midnight_separation and self.normal_allowed_from(now)>now) or
                     (not row['not_before'] and not self.midnight_separation and now >= (self.normal_one_am(row['created']) if self.strict_nights else self.normal_two_am(row['created']))))]
-        missed = {row['id'] for row in expired if row['ready_since'] and now>=row['ready_since']+600}
+        missed = {row['id'] for row in expired if row['ready_since'] and
+                  row['ready_since']+600<=row['claim_before']<=now}
         removed = {row['id'] for row in expired if self.missed_claim_limit and row['id'] in missed and row['missed_claims']+1>=self.missed_claim_limit}
         for row in expired:
             if row['id'] in removed:
@@ -389,13 +442,10 @@ class UnifiedQueue:
                 continue
             db.execute("UPDATE unified_tasks SET state='queued',allocations='{}',claim_before=0,ready_since=0,offer_id='',offer_end_before=0,backfill_end_before=0,backfill_no_buffer=0,missed_claims=missed_claims+? WHERE id=?",
                        (int(row['id'] in missed), row['id']))
-        pending=[row for row in pending if row['id'] not in removed]
-        missed-=removed
         if not missed:
             return
-        # Yield to the first later request that depends on the missed offer's
-        # cards. An unrelated next row must not cause an immediate re-offer.
-        # Keep other task types and already-issued offers in place.
+        # Yield blocked cards to the next affected account in the same queue.
+        # Keep unrelated requests and already-issued offers in place.
         rows=[dict(row) for row in db.execute("SELECT * FROM unified_tasks WHERE state IN ('queued','ready','active') ORDER BY queue_order,rowid")]
         reduced=[row for row in rows if row['id'] not in missed]
         busy,waiting=self._planning_inputs(reduced,now=now)
@@ -412,7 +462,7 @@ class UnifiedQueue:
         for row in pending:
             groups[(bool(row['not_before']),bool(row['urgent']))].append(row)
         for key, group in groups.items():
-            after={};moved=set()
+            order=[row['id'] for row in group if row['id'] not in removed]
             for i,row in enumerate(group):
                 if row['id'] not in missed:continue
                 allocations=json.loads(row['allocations'])
@@ -421,6 +471,7 @@ class UnifiedQueue:
                 blocked={p['id']:p for p in plan(self.nodes,busy+held,waiting,now,self.buffer)}
                 future_blocked=({p['id']:p for p in plan(self.nodes,future_busy+held,future_waiting,now,self.buffer)}
                                 if unknown else blocked)
+                affected=[]
                 for candidate in group[i+1:]:
                     job=candidate['id']
                     if job in missed or current[job]['state']!='queued':continue
@@ -434,15 +485,30 @@ class UnifiedQueue:
                                                 for node,cards in prediction.get('allocations',{}).items()):continue
                     held_start=held_prediction.get('start')
                     if held_start is None or held_start>start:
-                        after.setdefault(job,[]).append(row);moved.add(row['id']);break
-            order=[]
-            for row in group:
-                if row['id'] in moved:continue
-                order.append(row);order.extend(after.get(row['id'],[]))
-            groups[key] = iter(order)
-        for position, slot in enumerate(pending, 1):
-            row = next(groups[(bool(slot['not_before']),bool(slot['urgent']))])
-            db.execute('UPDATE unified_tasks SET queue_order=? WHERE id=?', (position, row['id']))
+                        affected.append(candidate)
+                if not affected:continue
+                # A second reservation by the same person should not take
+                # the handoff when another account is waiting for these cards.
+                target=affected[0]['id']
+                yielding={row['id']}
+                for candidate in affected:
+                    if candidate['account']!=row['account']:
+                        target=candidate['id']
+                        break
+                    yielding.add(candidate['id'])
+                else:
+                    target=affected[0]['id']
+                    yielding={row['id']}
+                position=order.index(target)
+                head=order[:position]
+                moved=[job for job in head if job in yielding]
+                if moved:
+                    order=[job for job in head if job not in yielding]+[target]+moved+order[position+1:]
+            groups[key]=iter(order)
+        retained=[row for row in pending if row['id'] not in removed]
+        for position, slot in enumerate(retained,1):
+            job=next(groups[(bool(slot['not_before']),bool(slot['urgent']))])
+            db.execute('UPDATE unified_tasks SET queue_order=? WHERE id=?',(position,job))
 
     def tick(self):
         with self.store.db() as db:
@@ -540,7 +606,9 @@ class UnifiedQueue:
 
     def _planning_inputs(self, rows, excluded=None, now=None):
         now = time.time() if now is None else now
-        busy, waiting = [], []
+        busy = [dict(node=w['node'],cards=self.nodes[w['node']],start=w['start'],end=w['end'],direct_end=w['end'])
+                for w in self.unavailability.intervals(now,now+2*86400)]
+        waiting = []
         for row in rows:
             if row['id'] == excluded:
                 continue
@@ -568,10 +636,8 @@ class UnifiedQueue:
                 if row['state']=='active' and row.get('backfill_no_buffer') and row['activated'] and row['requested_seconds']:
                     end=row['activated']+row['requested_seconds']
                 if row['state'] == 'active' and row['activated'] and row['requested_seconds'] and now >= row['activated'] + row['requested_seconds']:
-                    if self.overtime_control and not row['not_before'] and now<row['activated']+row['requested_seconds']+600:
-                        end=row['activated']+row['requested_seconds']+600
-                        direct_end=end
-                    else:end=direct_end=None
+                    deadline=self.normal_release_deadline(row)[0] if self.overtime_control and not row['not_before'] else now
+                    end=direct_end=deadline if now<deadline else None
                 else:direct_end = end if end is None or row.get('backfill_no_buffer') else end-self.buffer
                 for node, cards in json.loads(row['allocations']).items():
                     busy.append({'node': node, 'cards': cards, 'start': row['activated'] or row['created'], 'end': end, 'direct_end': direct_end,
@@ -588,6 +654,7 @@ class UnifiedQueue:
                 if self.strict_nights and not row['not_before']:
                     item['clip_finish_before']=self.normal_night_end(self.normal_allowed_from(now) if self.midnight_separation else row['created'])
                     item['avoid_windows']=self.avoid_windows(json.loads(row.get('avoid_slots','[]')),now)
+                    item['avoid_full_duration']=bool(row.get('avoid_full_duration'))
                     item['backfill_min_seconds']=row.get('backfill_min_seconds',0)
                 if row['fixed_node']:
                     item['allowed_nodes'] = [row['fixed_node']]
@@ -674,9 +741,11 @@ class UnifiedQueue:
                     db.execute('DELETE FROM confirmations WHERE job=?',(row['id'],))
                     db.execute('DELETE FROM reservations WHERE id=?',(row['id'],))
                     db.execute('DELETE FROM unified_tasks WHERE id=?',(row['id'],))
-                elif row['state']=='active' and row['activated'] and row['activated']+row['requested_seconds']>deadline:
-                    db.execute('UPDATE unified_tasks SET requested_seconds=? WHERE id=?',
-                               (max(1,math.floor(deadline-row['activated'])),row['id']))
+                else:
+                    begin=row['activated'] if row['state']=='active' else row['not_before']
+                    if begin and begin+row['requested_seconds']>deadline and deadline>begin:
+                        db.execute('UPDATE unified_tasks SET requested_seconds=? WHERE id=?',
+                                   (max(1,math.floor(deadline-begin)),row['id']))
         if self.normal_priority or self.midnight_separation:
             for row in db.execute("SELECT id,activated,requested_seconds FROM unified_tasks WHERE state='active' AND not_before=0 AND activated>0").fetchall():
                 limit=self.normal_night_end(row['activated'])
@@ -684,14 +753,12 @@ class UnifiedQueue:
                     db.execute('UPDATE unified_tasks SET requested_seconds=? WHERE id=?',
                                (max(1,math.floor(limit-row['activated'])),row['id']))
         if self.overtime_control:
-            active=db.execute('''SELECT r.id,r.account,r.allowed_employees,r.activated,r.requested_seconds,r.allocations,a.employee FROM unified_tasks r
+            active=db.execute('''SELECT r.id,r.account,r.allowed_employees,r.activated,r.requested_seconds,r.allocations,r.avoid_slots,r.avoid_full_duration,a.employee FROM unified_tasks r
                 JOIN accounts a ON a.id=r.account WHERE r.state='active' AND r.not_before=0
                 AND r.activated>0 AND r.requested_seconds>0''').fetchall()
-            expired=[row for row in active if now>=min(row['activated']+row['requested_seconds']+600,
-                      self.normal_night_end(row['activated']) if (self.normal_priority or self.midnight_separation) else math.inf)]
-            for row in expired:
-                reason=('cutoff' if (self.normal_priority or self.midnight_separation) and now>=self.normal_night_end(row['activated'])
-                        and self.normal_night_end(row['activated'])<row['activated']+row['requested_seconds']+600 else 'overtime')
+            for row in active:
+                deadline,reason=self.normal_release_deadline(row)
+                if now<deadline:continue
                 db.execute('INSERT OR IGNORE INTO unified_overtime_releases(job,account,employee,allowed_employees,released_at,reason,allocations) VALUES (?,?,?,?,?,?,?)',
                            (row['id'],row['account'],row['employee'],row['allowed_employees'],now,reason,row['allocations']))
                 db.execute('DELETE FROM confirmations WHERE job=?',(row['id'],))
@@ -731,6 +798,10 @@ class UnifiedQueue:
                         end=min(end,night['not_before']-(0 if self.midnight_separation else self.buffer))
                 future_avoid=[begin for begin,finish in self.avoid_windows(json.loads(row['avoid_slots']),now) if begin>now]
                 minimum=row['backfill_min_seconds'] if row['backfill_end_before'] else 60
+                if row['avoid_full_duration'] and future_avoid:
+                    avoid_begin=min(future_avoid)
+                    if avoid_begin<end and not row['backfill_end_before']:minimum=row['requested_seconds']
+                    end=min(end,avoid_begin)
                 deadline=min([row['claim_before'],self.normal_one_am(now if self.midnight_separation else row['created']),end-minimum+0.001,*future_avoid])
                 if deadline<=now:
                     db.execute("UPDATE unified_tasks SET state='queued',allocations='{}',claim_before=0,ready_since=0,offer_id='',offer_end_before=0,backfill_end_before=0,backfill_no_buffer=0 WHERE id=?",(row['id'],))
@@ -811,7 +882,12 @@ class UnifiedQueue:
                     offer_end=self.normal_night_end(now if self.midnight_separation else row['created'])
                     backfill_end=prediction.get('backfill_end_before',0)
                     if backfill_end:offer_end=min(offer_end,backfill_end)
-                    deadlines.extend(begin for begin,end in self.avoid_windows(json.loads(row['avoid_slots']),now) if begin>now)
+                    next_avoid=min((begin for begin,end in self.avoid_windows(json.loads(row['avoid_slots']),now) if begin>now),default=math.inf)
+                    deadlines.append(next_avoid)
+                    if row['avoid_full_duration'] and next_avoid<=offer_end:
+                        offer_end=next_avoid
+                        minimum=row['backfill_min_seconds'] if backfill_end else prediction['seconds']
+                        deadlines.append(offer_end-minimum+0.001)
                     fixed_night_ids={r['id'] for r in rows if r['not_before'] and r.get('night_fixed')}
                     for other in predictions.values():
                         if self.normal_priority:continue
@@ -950,6 +1026,37 @@ class UnifiedQueue:
                     joint.setdefault(blocker, []).append(queued[job_id])
         return dependent, joint
 
+    def extension_waiters(self, rows, now):
+        if not self.overtime_control:
+            return {}
+        waiting={row['id']:row for row in rows if row['state']=='queued' and not row['not_before']}
+        extending=[row for row in rows if row['state']=='active' and not row['not_before'] and row['extension_at']]
+        if not waiting or not extending:
+            return {}
+        busy,jobs=self._planning_inputs(rows,now=now)
+        actual={p['id']:p['start'] for p in plan(self.nodes,busy,jobs,now,self.buffer)}
+        result={}
+        for row in extending:
+            # Release only this allocation. Keep everyone else's reservations,
+            # machine constraints, and avoid slots in both plans.
+            released_busy,jobs=self._planning_inputs(rows,row['id'],now=now)
+            allocations=json.loads(row['allocations'])
+            affected=[]
+            for prediction in plan(self.nodes,released_busy,jobs,now,self.buffer):
+                waiter=waiting.get(prediction['id'])
+                start=prediction['start']
+                later=actual.get(prediction['id'])
+                if (waiter is None or waiter['created']>row['extension_at'] or start is None
+                        or (later is not None and later<=start)):
+                    continue
+                if any(set(cards).intersection(allocations.get(node,()))
+                       for node,cards in prediction['allocations'].items()):
+                    affected.append((start,waiter))
+            if affected:
+                first=min(start for start,_ in affected)
+                result[row['id']]=[waiter for start,waiter in affected if abs(start-first)<0.001]
+        return result
+
     def overtime_allowances(self, rows, now, blocked):
         """Estimate remaining overtime without delaying the current queue plan.
 
@@ -1028,7 +1135,8 @@ class UnifiedQueue:
         blocked=self.bottlenecks(rows,now)
         dependent,joint=self.overdue_resource_dependencies(rows,now)
         allowances=self.overtime_allowances(rows,now,{**blocked,**dependent})
-        alerts=self.alerts(rows,user,now,reset,blocked,dependent,joint)
+        extended=self.extension_waiters(rows,now)
+        alerts=self.alerts(rows,user,now,reset,blocked,dependent,joint,extended)
         for cancellation in missed_cancellations:
             if user.get('employee','') in [cancellation['employee'],*json.loads(cancellation['allowed_employees'])]:
                 alerts.append({'id':cancellation['id'],'kind':'missed-cancel',
@@ -1038,11 +1146,11 @@ class UnifiedQueue:
             # Copy before the public view removes account IDs and decodes fields.
             import copy
             notification_context.update(copy.deepcopy(dict(rows=rows,now=now,reset=reset,
-                blocked=blocked,dependent=dependent,joint=joint)))
+                blocked=blocked,dependent=dependent,joint=joint,extended=extended)))
         for release in releases:
             if release['account']==account or user.get('employee','') in json.loads(release['allowed_employees']):
-                prefix=('夜间预约已到上午 '+f'{int(self.night_carryover_cutoff_hour):02d}:{int(self.night_carryover_cutoff_hour*60)%60:02d} 截止时间' if release['reason']=='night-cutoff'
-                        else '已到凌晨 1 点截止时间' if release['reason']=='cutoff' else '预约超时超过 10 分钟')
+                prefix=('预约已到机器借用时段' if any(self.unavailability.active(node,release['released_at']) for node in json.loads(release['allocations'])) else '夜间预约已到上午 '+f'{int(self.night_carryover_cutoff_hour):02d}:{int(self.night_carryover_cutoff_hour*60)%60:02d} 截止时间' if release['reason']=='night-cutoff'
+                        else '预约已到避开时段' if release['reason']=='avoid-cutoff' else '已到凌晨 1 点截止时间' if release['reason']=='cutoff' else '预约超时超过 10 分钟')
                 suffix=('登记释放本身不会停止容器；如果预约卡进入夜间接管，将按夜间规则清理。'
                         if self.normal_priority else '容器和实际任务不会自动停止，请自行检查并停止任务。')
                 alerts.append({'id':'overtime-release:'+release['job'],'kind':'overtime-release',
@@ -1064,8 +1172,7 @@ class UnifiedQueue:
             row['can_claim'] = (row['mine'] or row['collaborator']) and row['state'] == 'ready'
             row['overdue_seconds'] = max(0,now-row['activated']-row['requested_seconds']) if row['state']=='active' and row['activated'] else 0
             row['overdue'] = bool(row['state']=='active' and row['activated'] and now>=row['activated']+row['requested_seconds'])
-            row['overtime_release_at'] = (min(row['activated']+row['requested_seconds']+600,
-                self.normal_night_end(row['activated']) if (self.normal_priority or self.midnight_separation) else math.inf)
+            row['overtime_release_at'] = (self.normal_release_deadline(row)[0]
                 if self.overtime_control and not row['not_before'] and row['state']=='active' and row['activated'] else 0)
             row['bottleneck'] = bool(row['state']=='active' and row['id'] in blocked)
             row['overdue_bottleneck'] = bool(row['overdue'] and row['bottleneck'])
@@ -1103,12 +1210,13 @@ class UnifiedQueue:
             pending=[r for r in rows if r['state'] in ('queued','ready') and bool(r['not_before'])==bool(row['not_before']) and r['urgent']==row['urgent']]
             row['can_raise_priority']=bool(user and user.get('admin') and not row['urgent'] and row in waiting and waiting.index(row)>0)
             row['can_lower_priority']=bool(user and not row['urgent'] and (row['mine'] or user.get('admin')) and row in pending and pending.index(row)<len(pending)-1)
-        return {'user': user, 'tasks': rows, 'nodes': list(self.nodes), 'cards_per_node': self.capacity, 'server_time': now, 'unified': True, 'can_urgent':can_urgent, 'normal_max_seconds':self.normal_max_seconds, 'normal_reservation_limit':self.normal_reservation_limit, 'default_avoid_slots':self.default_avoid_slots(user), 'night_carryover_cutoff_hour':self.night_carryover_cutoff_hour, 'missed_claim_limit':self.missed_claim_limit,
+        return {'node_unavailability':self.unavailability.public(now), 'unavailability_windows':self.unavailability.intervals(now,now+2*86400), 'user': user, 'tasks': rows, 'nodes': list(self.nodes), 'cards_per_node': self.capacity, 'server_time': now, 'unified': True, 'can_urgent':can_urgent, 'normal_max_seconds':self.normal_max_seconds, 'normal_reservation_limit':self.normal_reservation_limit, 'default_avoid_slots':self.default_avoid_slots(user), 'default_avoid_full_duration':self.default_avoid_full_duration(user), 'night_carryover_cutoff_hour':self.night_carryover_cutoff_hour, 'missed_claim_limit':self.missed_claim_limit,
                 'alerts':alerts, 'daily_reset_enabled':self.daily_reset, 'last_daily_reset':reset,
                 'extension_limit': 1, 'urgent_extension_limit': None, 'reservation_buffer_seconds': self.buffer,
                 'reservation_window': {'start': now, 'end': self.normal_night_end(now) if self.midnight_separation else self.cutoff(now), 'timezone': str(self.timezone),
                                        'start_dates': [(datetime.fromtimestamp(now, self.timezone).date() + timedelta(days=i)).isoformat() for i in (0, 1)],
-                                       'night_windows': self.night_windows(now)}}
+                                       'night_windows': self.night_windows(now),
+                                       'normal_enqueue_after': self.normal_allowed_from(now) if self.normal_enqueue_daytime_only else None}}
 
     def reservation_resources(self, data):
         cards, dual = data.get('cards'), data.get('dual', False)
@@ -1164,7 +1272,7 @@ class UnifiedQueue:
 
     def allocate_edited_night(self, db, row, seconds, resources, keep_cards):
         from queue_night_policy import reserve_night
-        reservations=[]
+        reservations=self.unavailable_reservations(row['not_before'],row['not_before']+seconds)
         for other in db.execute("SELECT * FROM unified_tasks WHERE id<>? AND not_before>0 AND state IN ('queued','ready','active') ORDER BY queue_order,rowid", (row['id'],)):
             begin=other['activated'] if other['state']=='active' and not other['night_fixed'] else other['not_before']
             allocation=json.loads(other['allocations'])
@@ -1216,10 +1324,11 @@ class UnifiedQueue:
             if 'requested_seconds' in data:
                 seconds = data['requested_seconds']
                 self.validate_duration(seconds, bool(row['not_before']))
-                seconds = self.fit_duration(seconds, dict(row), now)
+                seconds = self.fit_duration(seconds, {**dict(row),'allocations':'{}'}, now)
 
             current = (row['cards'], bool(row['dual']), row['fixed_node'])
             resources = resources or current
+            seconds = self.fit_node_duration(row['not_before'],seconds,resources)
             if resources == current and seconds == row['requested_seconds']:
                 if purpose != row['purpose']:
                     db.execute('UPDATE unified_tasks SET purpose=? WHERE id=?', (purpose, job))
@@ -1254,6 +1363,8 @@ class UnifiedQueue:
         if urgent and night:raise ControlError(400,'只有普通任务可以设为紧急')
         now = time.time()
         if type(night) is not bool:raise ControlError(400, '请选择有效的预约类型')
+        if not night and self.normal_enqueue_daytime_only and self.normal_allowed_from(now)>now:
+            raise ControlError(409, '普通预约每天北京时间 09:00 开放提交')
         cards, dual, fixed_node = self.reservation_resources(data)
         self.validate_duration(seconds, night)
         backfill=self.validate_backfill(data.get('backfill_min_seconds',0),seconds)
@@ -1267,11 +1378,14 @@ class UnifiedQueue:
         if not night and start:
             raise ControlError(400, '普通任务无需填写预约开始时间')
         avoid=self.validate_avoid_slots(data['avoid_slots'] if 'avoid_slots' in data else self.default_avoid_slots(user)) if self.strict_nights and not night else []
+        whole=(self.validate_avoid_full_duration(data['avoid_full_duration']) if 'avoid_full_duration' in data
+               else self.default_avoid_full_duration(user)) if self.strict_nights and not night else False
         # Exactly 09:00 belongs to the preceding night, not the following one.
         finish_before = self.night_cutoff(start if self.midnight_separation else start - 0.001) if night else (0 if self.midnight_separation else self.cutoff(now))
         if night and self.night_carryover_cutoff_hour is not None:
             deadline=self.night_hard_cutoff({'not_before':start,'finish_before':finish_before})
             seconds=min(seconds,math.floor(deadline-start))
+        seconds=self.fit_node_duration(start,seconds,(cards,dual,fixed_node))
         if not night and not self.midnight_separation and max(now, start) + seconds > finish_before:
             raise ControlError(400, '预约开始和预计结束时间都必须在次日上午 9 点前（含 9 点）')
         with self.store.db() as db:
@@ -1290,7 +1404,7 @@ class UnifiedQueue:
             allocation={};night_fixed=0
             if night and self.strict_nights:
                 from queue_night_policy import reserve_night
-                reservations=[]
+                reservations=self.unavailable_reservations(start,start+seconds)
                 for other in db.execute("SELECT * FROM unified_tasks WHERE not_before>0 AND state IN ('queued','ready','active') ORDER BY queue_order,rowid"):
                     other=dict(other);begin=other['activated'] if other['state']=='active' and not other['night_fixed'] else other['not_before']
                     cards_in_use=json.loads(other['allocations'])
@@ -1309,8 +1423,8 @@ class UnifiedQueue:
             db.execute('UPDATE unified_tasks SET purpose=? WHERE id=?',(purpose,job))
             if night_fixed:
                 db.execute('UPDATE unified_tasks SET night_fixed=1,allocations=?,night_requested_start=? WHERE id=?',(json.dumps(allocation),start,job))
-            if avoid:
-                db.execute('UPDATE unified_tasks SET avoid_slots=? WHERE id=?',(json.dumps(avoid),job))
+            if avoid or whole:
+                db.execute('UPDATE unified_tasks SET avoid_slots=?,avoid_full_duration=? WHERE id=?',(json.dumps(avoid),int(whole),job))
             if backfill:
                 db.execute('UPDATE unified_tasks SET backfill_min_seconds=? WHERE id=?',(backfill,job))
             if urgent:
@@ -1374,7 +1488,7 @@ class UnifiedQueue:
                 db.execute('UPDATE unified_tasks SET backfill_min_seconds=? WHERE id=?',(value,job))
             self._schedule(db,now)
 
-    def update_avoid_slots(self,user,job,slots,save_as_default=False):
+    def update_avoid_slots(self,user,job,slots,save_as_default=False,whole=None):
         if type(save_as_default) is not bool:raise ControlError(400,'以此为默认必须是布尔值')
         if not self.strict_nights or not isinstance(job,str):raise ControlError(400,'当前部署不支持避开时段')
         slots=self.validate_avoid_slots(slots);now=time.time()
@@ -1384,9 +1498,9 @@ class UnifiedQueue:
             if row['account']!=user['id'] and not user.get('admin'):raise ControlError(403,'只能修改自己的预约')
             if row['not_before'] or row['state'] not in ('queued','ready'):raise ControlError(409,'只能修改尚未开始的普通任务')
             if save_as_default and row['account']!=user['id']:raise ControlError(403,'只能从自己的预约保存个人默认时段')
-            db.execute('UPDATE unified_tasks SET avoid_slots=? WHERE id=?',(json.dumps(slots),job))
-            if save_as_default:
-                db.execute('INSERT INTO unified_user_preferences(account,default_avoid_slots) VALUES (?,?) ON CONFLICT(account) DO UPDATE SET default_avoid_slots=excluded.default_avoid_slots',(user['id'],json.dumps(slots)))
+            whole=bool(row['avoid_full_duration']) if whole is None else self.validate_avoid_full_duration(whole)
+            db.execute('UPDATE unified_tasks SET avoid_slots=?,avoid_full_duration=? WHERE id=?',(json.dumps(slots),int(whole),job))
+            if save_as_default:self.save_avoid_preference(db,user,slots,whole)
             self._schedule(db,now)
 
     @staticmethod
@@ -1492,6 +1606,10 @@ class UnifiedQueue:
                     if any(set(cards).intersection(reserved.get(node,[])) for node,cards in allocations.items()):
                         limit=min(limit,night['not_before']-(0 if self.midnight_separation else self.buffer))
                 new_end=now+extension_minutes*60
+                if row['avoid_full_duration'] and any(now<b and new_end>a for a,b in self.avoid_windows(json.loads(row['avoid_slots']),now)):
+                    raise ControlError(409,'延长后会进入避开时段，请选择更短时长或结束登记')
+                if self.unavailability.cutoff(allocations,now,new_end)<new_end:
+                    raise ControlError(409,'延长后会进入机器借用时段，请选择更短时间或结束任务')
                 if row['backfill_end_before'] and new_end>row['backfill_end_before']:
                     raise ControlError(409,'插空任务不能延长到影响前序预约，请按时结束登记并自行停止任务')
                 if new_end>limit:raise ControlError(409,'延长后会超过午夜 0 点截止时间，请选择更短时间或结束任务' if self.midnight_separation else '延长后会超过凌晨 '+('1' if self.normal_priority else '2')+' 点截止时间，请选择更短时间或结束任务')
@@ -1524,6 +1642,11 @@ class UnifiedQueue:
                     if row['backfill_end_before'] and seconds<row['backfill_min_seconds']:
                         raise ControlError(409,'插空剩余时间不足最低接受时长，请继续等待')
                     if seconds<60:raise ControlError(409,'剩余使用时段不足 1 分钟，请重新排队')
+                if row['avoid_full_duration'] and any(now<b and now+seconds>a for a,b in self.avoid_windows(json.loads(row['avoid_slots']),now)):
+                    raise ControlError(409,'使用时段会与避开时段重叠，请刷新后重新排队')
+                allocation=json.loads(row['allocations'])
+                if self.unavailability.cutoff(allocation,now,now+seconds)<now+seconds:
+                    raise ControlError(409,'这次分配已进入机器借用时段，请刷新后重新排队')
                 db.execute("UPDATE unified_tasks SET state='active',activated=?,requested_seconds=? WHERE id=?", (now,seconds,job))
             elif action == 'finish' and row['state'] == 'active':
                 db.execute('DELETE FROM unified_tasks WHERE id=?', (job,))

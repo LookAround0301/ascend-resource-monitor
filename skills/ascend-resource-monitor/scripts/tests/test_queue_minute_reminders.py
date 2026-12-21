@@ -20,7 +20,7 @@ const vm = require('vm');
 const source = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const calls=[];
 const row={id:'job',mine:true,state:'ready',can_claim:true,claim_before:1600,ready_since:1000,offer_id:'offer1',allocations:{}};
-const context={state:{tasks:[row],user:{id:'owner'},server_time:1000,alerts:[]},notifyAlerts:()=>{},ready:()=>true,
+const context={desktopNotifications:false,state:{tasks:[row],user:{id:'owner'},server_time:1000,alerts:[]},notifyAlerts:()=>{},permission:()=>'granted',ready:()=>true,
   delivered:new Map(),bottleneckStates:new Map(),openNotices:new Set(),resource:()=>'',invalidate:()=>{},failure:'',
   window:{focus:()=>{}},host:{scrollIntoView:()=>{}},
   Notification:function(title,options){calls.push({title,tag:options.tag});this.close=()=>{};}};
@@ -43,7 +43,7 @@ if(calls.length!==11)throw Error('New allocation did not get a new initial notic
         script=r'''
 const vm=require('vm'),source=JSON.parse(require('fs').readFileSync(0,'utf8')),calls=[];
 const row={id:'job',mine:true,state:'active',activated:1000,requested_seconds:3600,allocations:{},bottleneck:false};
-const context={state:{tasks:[row],user:{id:'owner'},server_time:1000,alerts:[]},registered:()=>true,permission:()=>'granted',ready:()=>true,
+const context={desktopNotifications:false,state:{tasks:[row],user:{id:'owner'},server_time:1000,alerts:[]},registered:()=>true,permission:()=>'granted',ready:()=>true,
  delivered:new Map(),bottleneckStates:new Map(),openNotices:new Set(),alertSeen:new Set(),overdueNotices:new Map(),resource:()=>'',invalidate:()=>{},failure:'',
  window:{focus:()=>{}},host:{scrollIntoView:()=>{}},Notification:function(title,options){calls.push({title,body:options.body,at:context.state.server_time});this.close=()=>{};}};
 vm.createContext(context);vm.runInContext(source,context);

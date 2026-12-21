@@ -251,6 +251,53 @@ class UnifiedWindowTests(unittest.TestCase):
             self.assertEqual({r['id']:r['created'] for r in rows}, created)
             with self.assertRaises(ControlError):self.queue.action(self.user,jobs[0],'claim',old_offer)
 
+    def test_timeout_yields_to_other_account_before_same_owner_on_same_node(self):
+        other=self.store.user(self.store.register('u12345679','Other','test-only-password'))
+        self.queue=UnifiedQueue(self.store,['a','b'],timezone='Asia/Shanghai',missed_claim_limit=2)
+        with patch('queue_unified.time.time',return_value=self.now) as clock:
+            first=self.add(machine='a',cards=8)
+            sibling=self.add(machine='a',cards=8)
+            clock.return_value+=30
+            unrelated=self.add(machine='b',cards=8)
+            waiter=self.queue.enqueue(other,{'purpose':'Fixture','machine':'a','cards':8,'requested_seconds':3600,'notifications_ready':True})
+            unrelated_offer=next(r['offer_id'] for r in self.queue.view(self.user)['tasks'] if r['id']==unrelated)
+            clock.return_value=self.now+600
+            rows={row['id']:row for row in self.queue.view(other)['tasks']}
+            self.assertEqual(rows[waiter]['state'],'ready')
+            self.assertEqual(next(r['offer_id'] for r in self.queue.view(self.user)['tasks'] if r['id']==unrelated),unrelated_offer)
+            self.assertEqual((rows[first]['state'],rows[first]['missed_claims']),('queued',1))
+            self.assertEqual((rows[sibling]['state'],rows[sibling]['missed_claims']),('queued',0))
+
+    def test_second_timeout_cancels_and_yields_to_other_account(self):
+        other=self.store.user(self.store.register('u12345679','Other','test-only-password'))
+        self.queue=UnifiedQueue(self.store,['a','b'],timezone='Asia/Shanghai',missed_claim_limit=2)
+        with patch('queue_unified.time.time',return_value=self.now) as clock:
+            first=self.add(machine='a',cards=8)
+            clock.return_value+=600
+            row=self.queue.view(self.user)['tasks'][0]
+            self.assertEqual((row['id'],row['missed_claims']),(first,1))
+            sibling=self.add(machine='a',cards=8)
+            waiter=self.queue.enqueue(other,{'purpose':'Fixture','machine':'a','cards':8,'requested_seconds':3600,'notifications_ready':True})
+            clock.return_value+=600
+            state=self.queue.view(self.user)
+            rows={row['id']:row for row in state['tasks']}
+            self.assertNotIn(first,rows)
+            self.assertEqual(rows[waiter]['state'],'ready')
+            self.assertEqual((rows[sibling]['state'],rows[sibling]['missed_claims']),('queued',0))
+            self.assertEqual([a['kind'] for a in state['alerts']].count('missed-cancel'),1)
+            with self.store.db() as db:
+                self.assertEqual(db.execute("SELECT payload FROM unified_notice_events WHERE job=? AND kind='missed-cancel'",(first,)).fetchone()[0],'{"limit": 2}')
+
+    def test_short_offer_is_not_counted_as_a_full_timeout(self):
+        self.queue=UnifiedQueue(self.store,['a','b'],timezone='Asia/Shanghai',missed_claim_limit=2)
+        with patch('queue_unified.time.time',return_value=self.now) as clock:
+            first=self.add(machine='a',cards=8)
+            with self.store.db() as db:
+                db.execute('UPDATE unified_tasks SET claim_before=?,missed_claims=1 WHERE id=?',(self.now+60,first))
+            clock.return_value+=601
+            row=self.queue.view(self.user)['tasks'][0]
+            self.assertEqual((row['id'],row['missed_claims']),(first,1))
+
     def test_offer_survives_restart_and_stale_offer_cannot_claim_reallocation(self):
         with patch('queue_unified.time.time', return_value=self.now):
             job=self.add(machine='a',cards=8)

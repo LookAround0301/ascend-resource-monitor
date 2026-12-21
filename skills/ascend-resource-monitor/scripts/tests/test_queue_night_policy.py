@@ -185,6 +185,19 @@ class StrictQueueTests(unittest.TestCase):
         row=next(r for r in self.queue.view(self.user)['tasks'] if r['id']==job)
         self.assertEqual(row['state'],'queued')
 
+    def test_default_deep_night_and_optional_full_duration(self):
+        self.clock.return_value=self.stamp('2026-11-04T21:30:00')
+        state=self.queue.view(self.user)
+        self.assertEqual(state['default_avoid_slots'][-4:],[44,45,46,47])
+        self.assertFalse(state['default_avoid_full_duration'])
+        job=self.add(requested_seconds=3600)
+        row=next(r for r in self.queue.view(self.user)['tasks'] if r['id']==job)
+        self.assertEqual(row['state'],'ready')
+        self.queue.update_avoid_slots(self.user,job,state['default_avoid_slots'],False,True)
+        row=next(r for r in self.queue.view(self.user)['tasks'] if r['id']==job)
+        self.assertEqual(row['state'],'queued')
+        self.assertEqual(row['estimated_start'],self.stamp('2026-11-05T00:00:00'))
+
     def test_offer_expires_at_avoid_window_even_if_initially_available(self):
         self.clock.return_value=self.stamp('2026-11-05T11:59:00')
         job=self.add()
@@ -198,7 +211,7 @@ class StrictQueueTests(unittest.TestCase):
 
     def test_shared_user_can_claim_and_finish_but_cannot_cancel(self):
         collaborator=self.store.user(self.store.register('u23456789','Shared','fixture-password'))
-        job=self.add()
+        job=self.add(avoid_slots=[])
         self.queue.allowed_user(self.user,job,'u23456789','add')
         row=next(r for r in self.queue.view(collaborator)['tasks'] if r['id']==job)
         self.assertTrue(row['collaborator']);self.assertTrue(row['can_claim'])
@@ -208,7 +221,7 @@ class StrictQueueTests(unittest.TestCase):
         self.assertFalse(any(r['id']==job for r in self.queue.view(self.user)['tasks']))
 
     def test_extension_only_during_grace_and_not_past_fixed_night(self):
-        job=self.add(requested_seconds=3600)
+        job=self.add(requested_seconds=3600,avoid_slots=[])
         row=next(r for r in self.queue.view(self.user)['tasks'] if r['id']==job)
         self.queue.action(self.user,job,'claim',row['offer_id'])
         with self.assertRaises(ControlError):self.queue.action(self.user,job,'extend',extension_minutes=10)
@@ -221,7 +234,7 @@ class StrictQueueTests(unittest.TestCase):
         with self.assertRaises(ControlError):self.queue.action(self.user,job,'extend',extension_minutes=10)
 
     def test_legacy_extension_history_is_preserved_but_cannot_extend_again(self):
-        job=self.add(requested_seconds=3600)
+        job=self.add(requested_seconds=3600,avoid_slots=[])
         row=next(r for r in self.queue.view(self.user)['tasks'] if r['id']==job)
         self.queue.action(self.user,job,'claim',row['offer_id'])
         self.clock.return_value+=3600+60
@@ -255,11 +268,11 @@ class StrictQueueTests(unittest.TestCase):
     def test_expired_grace_releases_registration_and_notifies_all_shared_users(self):
         shared=self.store.user(self.store.register('u23456789','Shared','fixture-password'))
         waiting=self.store.user(self.store.register('u34567890','Next','fixture-password'))
-        job=self.add(requested_seconds=3600)
+        job=self.add(requested_seconds=3600,avoid_slots=[])
         self.queue.allowed_user(self.user,job,'u23456789','add')
         row=next(r for r in self.queue.view(self.user)['tasks'] if r['id']==job)
         self.queue.action(shared,job,'claim',row['offer_id'])
-        next_job=self.queue.enqueue(waiting,{'purpose':'测试预约','machine':'a','cards':8,'requested_seconds':3600,'notifications_ready':True})
+        next_job=self.queue.enqueue(waiting,{'purpose':'测试预约','machine':'a','cards':8,'requested_seconds':3600,'notifications_ready':True,'avoid_slots':[]})
         self.clock.return_value+=3600
         owner_state=self.queue.view(self.user)
         self.assertEqual(next(r for r in owner_state['tasks'] if r['id']==next_job)['estimated_start'],self.clock.return_value+600)
@@ -281,10 +294,10 @@ class StrictQueueTests(unittest.TestCase):
 
     def test_extension_updates_next_user_forecast_and_alerts(self):
         waiting=self.store.user(self.store.register('u34567890','Next','fixture-password'))
-        job=self.add(requested_seconds=3600)
+        job=self.add(requested_seconds=3600,avoid_slots=[])
         row=next(r for r in self.queue.view(self.user)['tasks'] if r['id']==job)
         self.queue.action(self.user,job,'claim',row['offer_id'])
-        next_job=self.queue.enqueue(waiting,{'purpose':'测试预约','machine':'a','cards':8,'requested_seconds':3600,'notifications_ready':True})
+        next_job=self.queue.enqueue(waiting,{'purpose':'测试预约','machine':'a','cards':8,'requested_seconds':3600,'notifications_ready':True,'avoid_slots':[]})
         self.clock.return_value+=3600+60
         self.queue.action(self.user,job,'extend',extension_minutes=20)
         state=self.queue.view(waiting)
@@ -298,7 +311,7 @@ class StrictQueueTests(unittest.TestCase):
 
     def test_disabled_overtime_control_does_not_release_existing_reservation(self):
         self.queue=UnifiedQueue(self.store,['a','b'],timezone='Asia/Shanghai',strict_nights=True)
-        job=self.add(requested_seconds=3600)
+        job=self.add(requested_seconds=3600,avoid_slots=[])
         row=next(r for r in self.queue.view(self.user)['tasks'] if r['id']==job)
         self.queue.action(self.user,job,'claim',row['offer_id'])
         self.clock.return_value+=4200

@@ -167,7 +167,9 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
             return names_cache['names']
 
     strict_nights=settings.get('strict_nights') is True
-    unified=UnifiedQueue(store, config['nodes'], settings.get('reservation_buffer_seconds',600), settings.get('timezone','UTC'), settings.get('daily_reset',False), settings.get('cards_per_node',8),strict_nights,settings.get('overtime_control') is True,settings.get('normal_priority') is True,settings.get('normal_max_seconds',7200),settings.get('night_carryover_cutoff_hour'),settings.get('missed_claim_limit',0),settings.get('midnight_separation') is True,normal_reservation_limit=settings.get('normal_reservation_limit',5)) if settings.get('unified_queue') is True else None
+    unified=UnifiedQueue(store, config['nodes'], settings.get('reservation_buffer_seconds',600), settings.get('timezone','UTC'), settings.get('daily_reset',False), settings.get('cards_per_node',8),strict_nights,settings.get('overtime_control') is True,settings.get('normal_priority') is True,settings.get('normal_max_seconds',7200),settings.get('night_carryover_cutoff_hour'),settings.get('missed_claim_limit',0),settings.get('midnight_separation') is True,normal_reservation_limit=settings.get('normal_reservation_limit',5),node_unavailability=settings.get('node_unavailability'),normal_enqueue_daytime_only=settings.get('normal_enqueue_daytime_only') is True) if settings.get('unified_queue') is True else None
+    from queue_captcha import MorningCaptcha
+    captcha=MorningCaptcha(unified,settings.get('morning_web_captcha') is True) if unified else None
     if unified and settings.get('agent_reservations_enabled') is True:
         from queue_agent import initialize_events
         initialize_events(store)
@@ -185,7 +187,8 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
     if strict_nights:
         if not unified or not monitor:raise ValueError('Strict night reservations require process monitoring')
         from queue_night_coordinator import NightCoordinator
-        coordinator=NightCoordinator(unified,monitor,agent,lambda event:audit(config['audit_log'],event))
+        coordinator=NightCoordinator(unified,monitor,agent,lambda event:audit(config['audit_log'],event),
+                                     automatic_stop=settings.get('automatic_night_process_stop') is not False)
 
     def cookie_name(request):
         return session_cookie_name(store.session_namespace,request.host)
@@ -351,13 +354,16 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                     if coordinator:state['process_monitor_errors'].extend(coordinator.status)
                     if monitor and monitor.night_log_error:state['process_monitor_errors'].append(monitor.night_log_error)
                     if unified:
+                        state['morning_web_captcha_required']=captcha.required(state['server_time'])
+                        if state['morning_web_captcha_required'] and request.headers.get('X-A5-Queue-UI-Version')!=QUEUE_UI_VERSION:
+                            state.setdefault('process_monitor_errors',[]).append('预约页面已更新，请刷新页面加载图片验证码。')
                         state['night_auto_finish_enabled']=bool(monitor and not strict_nights)
                         state['strict_nights']=strict_nights
                         state['overtime_control']=unified.overtime_control
                         state['normal_priority']=unified.normal_priority
                         state['midnight_separation']=unified.midnight_separation
                         if unified.midnight_separation and request.headers.get('X-A5-Queue-UI-Version')!=QUEUE_UI_VERSION:
-                            state.setdefault('process_monitor_errors',[]).append('页面已更新，请刷新页面：普通预约跨午夜截短，00:00–09:00 暂停开始；夜间预约 00:00 后开始并于 09:00 结束登记。')
+                            state.setdefault('process_monitor_errors',[]).append('页面已更新，请刷新页面：请查看最新预约规则。')
                         if unified.normal_priority and request.headers.get('X-A5-Queue-UI-Version')!=QUEUE_UI_VERSION:
                             cutoff=unified.night_carryover_cutoff_hour
                             cutoff_text=(f'夜间任务最晚 {int(cutoff):02d}:{int(cutoff*60)%60:02d} 释放登记，容器继续运行。' if cutoff is not None else '')
@@ -433,7 +439,7 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                 # deployment that has not upgraded yet.
                 set_session_cookie(response,request,'');return response
             if unified:
-                if person.get('registered') and (operation in ('enqueue','agent-enqueue','unified-resources','unified-urgent','unified-backfill','unified-avoid','unified-allowed') or (operation in ('unified-action','agent-action') and data.get('action') in ('claim','extend'))):
+                if person.get('registered') and (operation in ('enqueue','captcha-create','agent-enqueue','unified-resources','unified-urgent','unified-backfill','unified-avoid','unified-allowed') or (operation in ('unified-action','agent-action') and data.get('action') in ('claim','extend'))):
                     # Always re-read the authoritative rosters for writes; UI status is only a cache.
                     await require_personnel_whitelist(person['employee'],person['name'])
                 if operation in ('unified-allowed-lookup','unified-allowed-search','unified-allowed-names','unified-allowed'):
@@ -469,13 +475,13 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                 if operation=='unified-avoid-default':
                     if not person.get('registered'):raise ControlError(401,'请先登录个人账号')
                     if data.get('confirmed') is not True:raise ControlError(400,'请先确认操作')
-                    slots=unified.set_default_avoid_slots(person,data.get('avoid_slots'))
+                    slots=unified.set_default_avoid_slots(person,data.get('avoid_slots'),data.get('avoid_full_duration'))
                     event(person,'unified_avoid_default')
-                    return web.json_response({'message':'已保存为我的默认避开时段，新建普通预约时自动使用','default_avoid_slots':slots})
+                    return web.json_response({'message':'已保存为我的默认避开时段，新建普通预约时自动使用','default_avoid_slots':slots,'default_avoid_full_duration':unified.default_avoid_full_duration(person)})
                 if operation=='unified-avoid':
                     if not person.get('registered'):raise ControlError(401,'请先登录个人账号')
                     if data.get('confirmed') is not True:raise ControlError(400,'请先确认操作')
-                    unified.update_avoid_slots(person,data.get('job'),data.get('avoid_slots'),data.get('save_as_default',False))
+                    unified.update_avoid_slots(person,data.get('job'),data.get('avoid_slots'),data.get('save_as_default',False),data.get('avoid_full_duration'))
                     event(person,'unified_avoid',job=data.get('job'),save_as_default=data.get('save_as_default',False))
                     return web.json_response({'message':'已更新避开时段，预计开始时间已重新计算'+('；已保存为我的默认，新建普通预约时自动使用' if data.get('save_as_default') else '')})
                 if operation=='unified-resources':
@@ -561,14 +567,20 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                         if set(data)!={'operation','request'}:raise ControlError(400,'无效预约请求')
                         result=await asyncio.to_thread(agent_command,unified,store,dict(
                             mode='agent_execute',employee=person['employee'],request=data['request'],
-                            operation=operation_id,expires=time.time()+300))
+                            operation=operation_id,expires=time.time()+300),
+                            block_morning=settings.get('agent_morning_booking_block') is True)
                         try:event(person,'agent_enqueue',job=result['job'],operation=operation_id)
                         except Exception:logging.error('Agent reservation secondary audit unavailable; receipt persisted')
                     return web.json_response(result,headers={'Cache-Control':'no-store'})
+                if operation=='captcha-create':
+                    if not person['registered']:raise ControlError(401,'请先登录个人账号')
+                    result=await asyncio.to_thread(captcha.issue,person,session_token(request),data)
+                    return web.json_response(result,headers={'Cache-Control':'no-store'})
                 if operation=='enqueue':
                     if not person['registered']:raise ControlError(400,'提交预约前请先登录个人账号')
-                    event(person,'enqueue_unified')
-                    job=unified.enqueue(person,data)
+                    job=await asyncio.to_thread(captcha.submit,person,session_token(request),data)
+                    try:event(person,'enqueue_unified',job=job)
+                    except Exception:logging.error('Reservation secondary audit unavailable; reservation persisted')
                     message=('已提交夜间预约；普通任务优先，开始时间可能顺延' if unified.normal_priority and data.get('night') is True else '已加入统一队列')
                     return web.json_response({'message':message,'job':job})
                 if operation=='unified-action':
@@ -638,7 +650,11 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                     raise
                 return web.json_response({'message':'停止请求已提交，正在核实结果；任务停止成功后才会释放队列','operation_id':payload['operation_id'],'node':row['node'],'state':result['state']})
             raise ControlError(404,'未知接口')
-        except ControlError as e:return web.json_response({'message':e.message},status=e.status,headers={'Cache-Control':'no-store'})
+        except ControlError as e:
+            message=e.message
+            if operation=='enqueue' and e.status==428 and request.headers.get('X-A5-Queue-UI-Version')!=QUEUE_UI_VERSION:
+                message='预约页面已更新，请刷新页面加载图片验证码后重新预约（09:00–10:00）'
+            return web.json_response({'message':message},status=e.status,headers={'Cache-Control':'no-store'})
         except (ValueError,TypeError,KeyError):return web.json_response({'message':'参数无效，请刷新后重试'},status=400)
         except Exception:return web.json_response({'message':'操作结果暂不能确认，请刷新队列核实，不要连续提交'},status=503)
 

@@ -1,6 +1,7 @@
 """Idempotent agent operations and durable reservation events."""
 import copy
 from contextlib import closing
+from datetime import datetime
 import hashlib
 import json
 import math
@@ -10,11 +11,11 @@ import time
 from control_common import ControlError
 from queue_mobile import EMPLOYEE, HEX32, TransactionStore
 
-FIELDS = {'purpose','machine','cards','night','not_before','requested_seconds','avoid_slots',
+FIELDS = {'purpose','machine','cards','night','not_before','requested_seconds','avoid_slots','avoid_full_duration',
           'backfill_min_seconds'}
 
 
-def command(unified, store, payload):
+def command(unified, store, payload, *, block_morning=False):
     if set(payload) - {'mode','employee','request','operation','expires'}:
         raise ControlError(400, '无效预约请求')
     mode, employee, data = payload.get('mode'), payload.get('employee'), payload.get('request')
@@ -42,6 +43,8 @@ def command(unified, store, payload):
                     raise ControlError(409,'预约请求编号已被其他请求使用')
                 return json.loads(old['result'])
             if not now<expires<=now+301:raise ControlError(409,'确认已过期，请重新申请')
+        if block_morning and datetime.fromtimestamp(time.time(),unified.timezone).hour==9:
+            raise ControlError(403,'北京时间 09:00–10:00 暂停 Agent 新建预约，请在 10:00 后提交。')
         queue=copy.copy(unified);queue.store=TransactionStore(db)
         if mode=='agent_preview':db.execute('SAVEPOINT agent_preview')
         try:

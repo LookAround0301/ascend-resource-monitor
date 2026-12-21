@@ -202,6 +202,18 @@ class MonitorTests(unittest.TestCase):
         stale=self.monitor.card_usage([task],self.now+31)['a']
         self.assertEqual(stale[0],'reserved_unknown');self.assertTrue(all(x=='unreserved_unknown' for x in stale[1:]))
 
+    def test_missing_display_name_does_not_hide_exact_reservation_match(self):
+        self.monitor.ingest(inventory(self.now,name=''),self.now)
+        row=self.monitor.current(self.now)[0]
+        owner={'state':'active','employee':'u12345678','allocations':{'a':[0]}}
+        shared={'state':'active','employee':'u12345670','allowed_employees':['u12345678'],'allocations':{'a':[0]}}
+        other={'state':'active','employee':'u12345670','allocations':{'a':[0]}}
+        for task in (owner,shared):
+            self.assertEqual(self.monitor.classification(row,[task]),'已登记使用')
+            self.assertEqual(self.monitor.card_usage([task],self.now)['a'][0],'reserved_user')
+        self.assertEqual(self.monitor.classification(row,[other]),'待核实')
+        self.assertEqual(self.monitor.card_usage([other],self.now)['a'][0],'reserved_unverified')
+
     def test_card_usage_is_scoped_to_the_specific_reservation(self):
         own={'state':'active','employee':'u12345678','allocations':{'a':[0]}}
         other={'state':'active','employee':'u12345670','allocations':{'a':[1]}}

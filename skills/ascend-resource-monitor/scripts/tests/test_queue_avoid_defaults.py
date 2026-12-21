@@ -12,7 +12,7 @@ from control_common import ControlError
 from queue_store import QueueStore
 from queue_unified import UnifiedQueue
 
-MEALS=[24,25,26,27,35,36,37,38]
+DEFAULT_AVOID=[24,25,26,27,35,36,37,44,45,46,47]
 
 
 class AvoidDefaultsTests(unittest.TestCase):
@@ -38,10 +38,10 @@ class AvoidDefaultsTests(unittest.TestCase):
         job=self.add();self.queue.update_avoid_slots(self.one,job,[20,21,20],True)
         self.queue=self.reopen()
         self.assertEqual(self.queue.view(self.one)['default_avoid_slots'],[20,21])
-        self.assertEqual(self.queue.view(self.two)['default_avoid_slots'],MEALS)
-        self.assertEqual(self.queue.view(None)['default_avoid_slots'],MEALS)
+        self.assertEqual(self.queue.view(self.two)['default_avoid_slots'],DEFAULT_AVOID)
+        self.assertEqual(self.queue.view(None)['default_avoid_slots'],DEFAULT_AVOID)
         self.assertEqual(self.slots(self.add()),[20,21])
-        self.assertEqual(self.slots(self.add(self.two)),MEALS)
+        self.assertEqual(self.slots(self.add(self.two)),DEFAULT_AVOID)
 
     def test_empty_default_and_explicit_override_survive_reload(self):
         job=self.add();self.queue.update_avoid_slots(self.one,job,[],True)
@@ -56,7 +56,7 @@ class AvoidDefaultsTests(unittest.TestCase):
         self.queue.update_avoid_slots(self.one,job,[20],True)
         self.queue.update_avoid_slots(self.one,job,[22])
         self.assertEqual(self.slots(job),[22])
-        self.assertEqual(self.slots(other),MEALS)
+        self.assertEqual(self.slots(other),DEFAULT_AVOID)
         self.assertEqual(self.queue.default_avoid_slots(self.one),[20])
 
     def test_rejected_edit_does_not_update_any_defaults(self):
@@ -66,16 +66,16 @@ class AvoidDefaultsTests(unittest.TestCase):
         for flag in ('true',1,None):
             with self.assertRaises(ControlError):self.queue.update_avoid_slots(self.one,job,[],flag)
         with self.assertRaises(ControlError):self.queue.update_avoid_slots(self.one,job,[48],True)
-        self.assertEqual(self.slots(job),MEALS)
-        self.assertEqual(self.queue.default_avoid_slots(self.one),MEALS)
-        self.assertEqual(self.queue.default_avoid_slots(self.two),MEALS)
+        self.assertEqual(self.slots(job),DEFAULT_AVOID)
+        self.assertEqual(self.queue.default_avoid_slots(self.one),DEFAULT_AVOID)
+        self.assertEqual(self.queue.default_avoid_slots(self.two),DEFAULT_AVOID)
 
     def test_schedule_failure_rolls_back_reservation_and_preference(self):
         job=self.add()
         with patch.object(self.queue,'_schedule',side_effect=RuntimeError('fixture failure')):
             with self.assertRaises(RuntimeError):self.queue.update_avoid_slots(self.one,job,[],True)
-        self.assertEqual(self.slots(job),MEALS)
-        self.assertEqual(self.queue.default_avoid_slots(self.one),MEALS)
+        self.assertEqual(self.slots(job),DEFAULT_AVOID)
+        self.assertEqual(self.queue.default_avoid_slots(self.one),DEFAULT_AVOID)
 
     def test_active_and_night_reservations_cannot_set_defaults(self):
         job=self.add()
@@ -84,7 +84,7 @@ class AvoidDefaultsTests(unittest.TestCase):
         with self.assertRaises(ControlError):self.queue.update_avoid_slots(self.one,job,[],True)
         night=self.add(night=True,not_before=datetime(2026,11,24,2,tzinfo=ZoneInfo('Asia/Shanghai')).timestamp())
         with self.assertRaises(ControlError):self.queue.update_avoid_slots(self.one,night,[],True)
-        self.assertEqual(self.queue.default_avoid_slots(self.one),MEALS)
+        self.assertEqual(self.queue.default_avoid_slots(self.one),DEFAULT_AVOID)
 
 
 class AvoidDefaultsHTTPTests(unittest.IsolatedAsyncioTestCase):
@@ -126,7 +126,7 @@ class AvoidDefaultsHTTPTests(unittest.IsolatedAsyncioTestCase):
         result=await self.post('unified-avoid',{'job':job,'avoid_slots':[],'save_as_default':True,'confirmed':True},self.one)
         self.assertIn('已保存为我的默认',result['message'])
         self.assertEqual((await self.state(self.one))['default_avoid_slots'],[])
-        self.assertEqual((await self.state(self.two))['default_avoid_slots'],MEALS)
+        self.assertEqual((await self.state(self.two))['default_avoid_slots'],DEFAULT_AVOID)
         next_job=(await self.post('enqueue',payload,self.one))['job']
         self.assertEqual(next(r['avoid_slots'] for r in (await self.state(self.one))['tasks'] if r['id']==next_job),[])
         await self.post('unified-avoid',{'job':job,'avoid_slots':[20],'confirmed':True},self.one)
@@ -137,14 +137,14 @@ class AvoidDefaultsHTTPTests(unittest.IsolatedAsyncioTestCase):
         payload={'job':job,'avoid_slots':[],'save_as_default':True,'confirmed':True}
         await self.post('unified-avoid',payload,self.two,403)
         await self.post('unified-avoid',{**payload,'save_as_default':'true'},self.one,400)
-        self.assertEqual((await self.state(self.one))['default_avoid_slots'],MEALS)
+        self.assertEqual((await self.state(self.one))['default_avoid_slots'],DEFAULT_AVOID)
 
     async def test_form_saves_default_without_creating_or_editing_reservations(self):
         self.assertEqual((await self.state(self.one))['tasks'],[])
         result=await self.post('unified-avoid-default',{'avoid_slots':[22,20,20],'confirmed':True,'account':self.store.user(self.two)['id']},self.one)
         self.assertEqual(result['default_avoid_slots'],[20,22])
         self.assertEqual((await self.state(self.one))['default_avoid_slots'],[20,22])
-        self.assertEqual((await self.state(self.two))['default_avoid_slots'],MEALS)
+        self.assertEqual((await self.state(self.two))['default_avoid_slots'],DEFAULT_AVOID)
         self.assertEqual((await self.state(self.one))['tasks'],[])
         job=(await self.post('enqueue',{'purpose':'测试预约','cards':1,'requested_seconds':60,'notifications_ready':True},self.one))['job']
         await self.post('unified-avoid-default',{'avoid_slots':[],'confirmed':True},self.one)
@@ -157,7 +157,7 @@ class AvoidDefaultsHTTPTests(unittest.IsolatedAsyncioTestCase):
         await self.post('unified-avoid-default',payload,'invalid-session',401)
         await self.post('unified-avoid-default',{**payload,'confirmed':False},self.one,400)
         await self.post('unified-avoid-default',{**payload,'avoid_slots':[48]},self.one,400)
-        self.assertEqual((await self.state(self.one))['default_avoid_slots'],MEALS)
+        self.assertEqual((await self.state(self.one))['default_avoid_slots'],DEFAULT_AVOID)
 
 
 if __name__=='__main__':unittest.main()

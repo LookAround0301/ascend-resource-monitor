@@ -103,7 +103,7 @@ def create_app(config, agent_override=None, describe_override=None, guard_overri
             else:
                 # Node URLs are exclusively server configuration, never request input.
                 async with app['http'].post(node['url']+'/stop',json={'request':data,'actor':actor},
-                                             ssl=app['tls'],allow_redirects=False) as r:
+                                             ssl=app['tls'],server_hostname=node.get('tls_server_name'),allow_redirects=False) as r:
                     result=await r.json()
                     if r.status!=200: raise ControlError(r.status,result.get('message','停止请求失败'))
             audit(config['audit_log'],{**event,'result':'completed'})
@@ -135,7 +135,7 @@ def create_app(config, agent_override=None, describe_override=None, guard_overri
             if not node:raise ControlError(400,'目标主机不在管理范围')
             if describe_override:info=await describe_override(data)
             else:
-                async with app['http'].get(node['url']+'/info',params={'node':data['node'],'target':request.query['target']},ssl=app['tls'],allow_redirects=False) as r:
+                async with app['http'].get(node['url']+'/info',params={'node':data['node'],'target':request.query['target']},ssl=app['tls'],server_hostname=node.get('tls_server_name'),allow_redirects=False) as r:
                     info=await r.json()
                     if r.status!=200:raise ControlError(r.status,info.get('message','无法核实容器状态'))
             body=confirmation(actor,data,info,back);status=200
@@ -152,8 +152,9 @@ def create_app(config, agent_override=None, describe_override=None, guard_overri
         if node not in config['nodes']: raise ControlError(400, '目标主机不在管理范围')
         if guard_override: return await guard_override(node, path, data, actor)
         payload = {'request': data, 'actor': actor} if data is not None else None
-        async with app['http'].request('POST' if payload else 'GET', config['nodes'][node]['url'] + path,
-                                       json=payload, ssl=app['tls'], allow_redirects=False, auto_decompress=True) as r:
+        target=config['nodes'][node]
+        async with app['http'].request('POST' if payload else 'GET', target['url'] + path,
+                                       json=payload, ssl=app['tls'], server_hostname=target.get('tls_server_name'), allow_redirects=False, auto_decompress=True) as r:
             result = await r.json()
             if r.status != 200: raise ControlError(r.status, result.get('message', '容器管控请求失败'))
             return result

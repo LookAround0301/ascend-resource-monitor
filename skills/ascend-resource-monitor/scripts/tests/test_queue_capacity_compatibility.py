@@ -77,7 +77,7 @@ class CapacityCompatibilityTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'),'Node.js required for the DOM fixture')
     def test_frontend_default8_and_opt_in16_options_and_occupancy(self):
         fields='function resourceFields(){'+HOME_JS.split('  function resourceFields(){',1)[1].split('  function duration(',1)[0]
-        render='function renderCards(){'+HOME_JS.split('  function renderCards(){',1)[1].split('  function render(){',1)[0]
+        render='function unreservedCardForecast(state,node,card){'+HOME_JS.split('  function unreservedCardForecast(state,node,card){',1)[1].split('  function render(){',1)[0]
         script=r'''
 const assert=require('assert/strict'),vm=require('vm'),source=JSON.parse(require('fs').readFileSync(0,'utf8'));
 class Element {

@@ -1,5 +1,7 @@
 from pathlib import Path
 import asyncio
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 import json
 import os
 import secrets
@@ -17,7 +19,8 @@ class AgentHTTPTests(unittest.IsolatedAsyncioTestCase):
         async def identity(request):return {'admin':False}
         async def forbidden(*args,**kwargs):raise AssertionError('No host control')
         cfg={'nodes':{'A5-118':{},'A5-124':{}},'audit_log':str(Path(self.temp.name)/'audit'),
-             'task_queue':{'database':str(Path(self.temp.name)/'queue.db'),'unified_queue':True,'agent_reservations_enabled':True}}
+             'task_queue':{'database':str(Path(self.temp.name)/'queue.db'),'unified_queue':True,'agent_reservations_enabled':True,'timezone':'Asia/Shanghai'}}
+        self.settings=cfg['task_queue']
         self.app=web.Application();self.store=install_queue(self.app,cfg,identity,forbidden,forbidden)
         self.server=TestServer(self.app);await self.server.start_server()
         self.session=ClientSession(cookie_jar=CookieJar(unsafe=True))
@@ -37,6 +40,35 @@ class AgentHTTPTests(unittest.IsolatedAsyncioTestCase):
         r=await self.post('agent-result',{'operation':op});self.assertEqual(r.status,404)
         r=await self.post('agent-enqueue',body);self.assertEqual(r.status,409)
         with self.store.db() as db:self.assertEqual(db.execute('SELECT count(*) FROM unified_tasks').fetchone()[0],1)
+    async def test_morning_policy_blocks_new_agent_appointments_only(self):
+        self.settings['agent_morning_booking_block']=True
+        self.assertEqual((await self.post('login',{'employee':'a00000001','name':'User One'})).status,200)
+        request={'purpose':'Fixture','machine':'A5-118','cards':1,'requested_seconds':1800}
+        before={'operation':secrets.token_hex(16),'request':request}
+        later={'operation':secrets.token_hex(16),'request':{**request,'machine':'A5-124'}}
+        # This fixture uses China time as the queue timezone.
+        china=timezone(timedelta(hours=8))
+        def at(hour,minute=0,second=0):
+            return datetime(2026,12,14,hour,minute,second,tzinfo=china).timestamp()
+        with patch('queue_agent.time.time',return_value=at(8,59,59)) as clock:
+            response=await self.post('agent-enqueue',before)
+            self.assertEqual(response.status,200,await response.text())
+            receipt=await response.json()
+            for value in (at(9),at(9,59,59)):
+                clock.return_value=value
+                response=await self.post('agent-enqueue',later)
+                self.assertEqual(response.status,403)
+                self.assertIn('09:00–10:00',(await response.json())['message'])
+            self.assertEqual(await (await self.post('agent-enqueue',before)).json(),receipt)
+            self.assertEqual(await (await self.post('agent-result',{'operation':before['operation']})).json(),receipt)
+            response=await self.post('enqueue',{**request,'notifications_ready':True})
+            self.assertEqual(response.status,200,await response.text())
+            clock.return_value=at(10)
+            response=await self.post('agent-enqueue',later)
+            self.assertEqual(response.status,200,await response.text())
+        with self.store.db() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM unified_tasks').fetchone()[0],3)
+
     async def test_unknown_fields_and_name_mismatch_rejected(self):
         self.assertEqual((await self.post('login',{'employee':'a00000001','name':'User One'})).status,200)
         body={'operation':secrets.token_hex(16),'request':{'purpose':'测试预约','machine':'auto','cards':1,'requested_seconds':1800,'admin':True}}

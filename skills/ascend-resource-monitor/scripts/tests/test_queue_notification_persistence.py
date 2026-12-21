@@ -19,7 +19,8 @@ class NotificationPersistenceTests(unittest.TestCase):
 const vm=require('vm'),source=JSON.parse(require('fs').readFileSync(0,'utf8')),storage=new Map();
 const localStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
 function make(user){
- const elements={join:{},'enable-notifications':{},'notification-status':{}};
+ const elements={join:{},kind:{value:'normal'},'enable-notifications':{classList:{toggle(){}}},'notification-status':{},
+  'booking-captcha-submit':{},'booking-captcha-refresh':{},'booking-captcha-cancel':{},'booking-captcha':{open:false},message:{}};
  function Notice(){this.close=()=>{};queueMicrotask(()=>this.onshow&&this.onshow());}
  Notice.permission='granted';
  const c={state:{user:{id:user,registered:true}},verifiedUser:null,verifying:false,version:0,failure:'',submitting:false,stopped:false,

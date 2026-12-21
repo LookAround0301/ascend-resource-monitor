@@ -104,6 +104,8 @@ class ContainerGuard:
     def __init__(self, engine, candidates=None, identity_check=None):
         self.engine = engine
         self.config = engine.config['guard']
+        from node_unavailability import NodeUnavailability
+        self.unavailability=NodeUnavailability([engine.config['node']],self.config.get('node_unavailability'),self.config.get('timezone','UTC'))
         if self.config.get('unknown_npu_action', 'process') not in ('process', 'container'):
             raise ValueError('Invalid unknown NPU action')
         self.path = Path(self.config['state_file'])
@@ -151,6 +153,9 @@ class ContainerGuard:
 
     def entries(self):
         return self.state['entries']
+
+    def automatic_paused(self):
+        return self.unavailability.active(self.engine.config['node'],time.time())
 
     def enabled(self):
         # Legacy installations retain their explicit configuration until switched.
@@ -265,6 +270,7 @@ class ContainerGuard:
             self.save()
 
     def enforce(self, cid, entry):
+        if self.automatic_paused():return
         if entry['whitelisted'] or not entry.get('marked_at'): return
         if self.personnel_exempt(cid, entry): return
         try: info = self.engine.docker.inspect(cid)
@@ -290,6 +296,7 @@ class ContainerGuard:
         self.record_display(entry, 'container', '停止结果待核实', new_attempt=True)
         self.save()  # durable intent before Docker, also across daemon restarts
         try:
+            if self.automatic_paused():return
             self.engine.docker.stop(cid)
             try:
                 stopped = not self.engine.docker.inspect(cid).get('State', {}).get('Running')
@@ -323,6 +330,9 @@ class ContainerGuard:
 
     def scan(self):
         with self.engine.lock:
+            if self.automatic_paused():
+                self.last_scan=time.time()
+                return
             if self.stopped.is_set(): raise RuntimeError('Guard state writes failed')
             if time.monotonic() >= self.next_discovery:
                 self.next_discovery = time.monotonic() + 10
@@ -338,6 +348,7 @@ class ContainerGuard:
             self.last_scan = time.time()
 
     def enforce_unknown(self):
+        if self.automatic_paused():return
         if self.config.get('unknown_npu_action', 'process') == 'container':
             return self.enforce_unknown_containers()
         if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
@@ -374,6 +385,7 @@ class ContainerGuard:
                 if cid:
                     self.record_unknown_interception(row, info, sig.name, '待核实', new_attempt=True)
                 try:
+                    if self.automatic_paused():return
                     signal.pidfd_send_signal(fd, sig)
                 except ProcessLookupError:
                     if cid:
@@ -391,6 +403,7 @@ class ContainerGuard:
         self.unknown_terminated = {k:v for k,v in self.unknown_terminated.items() if k in seen}
 
     def enforce_unknown_containers(self):
+        if self.automatic_paused():return
         """Stop a verified unknown NPU owner's container once per observed instance."""
         if self.config.get('unknown_npu_action') != 'container':
             raise ValueError('Unknown container stops require explicit configuration')
@@ -461,6 +474,7 @@ class ContainerGuard:
                 self.record_display(entry, 'container', entry['last_result'], new_attempt=True)
             self.save()  # An uncertain state write must prevent the Docker action.
             try:
+                if self.automatic_paused():return
                 self.engine.docker.stop(cid)
                 try: stopped = self.engine.docker.inspect(cid).get('State',{}).get('Running') is False
                 except ControlError as error:

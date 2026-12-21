@@ -189,3 +189,16 @@ After the existing same-origin login, `POST /a5-queue/api/agent-enqueue` accepts
 For A5 and both A3 queues, an opted-in short backfill may end at an earlier reservation's predicted start without the ten-minute buffer when the earlier reservation is held until that time by an avoid window and the selected cards could have accommodated it earlier without that window. If the start is determined by resource availability or another overlapping reservation requires a buffer, the buffer remains. The offer persists its no-buffer classification across replans and restarts. An overdue backfill still blocks the earlier reservation until normal release handling; ending registration does not stop a workload.
 
 Use a local SSH tunnel or certificate-verified HTTPS for user-facing access. Do not expose the unencrypted loopback proxy publicly or place personal identities and local endpoint configuration in the repository. Test with temporary databases and a fake backend; do not create real reservations merely to exercise the API.
+
+
+### Optional A5 scheduling controls
+
+Set these keys under `task_queue` for the unified queue. Leave site addresses, certificates and deployment-specific windows outside the repository.
+
+- `normal_enqueue_daytime_only` limits new regular bookings to 09:00–24:00 in the configured queue timezone. Existing queued jobs are retained overnight.
+- `agent_morning_booking_block` blocks new agent bookings from 09:00 until 10:00. Existing receipts, claims and other actions remain available.
+- `morning_web_captcha` requires a short-lived image challenge during the morning window. Install the Cairo shared library on the proxy host and deploy the matching web UI. A missing renderer prevents challenge issuance. Reload older browser tabs after upgrading.
+- `node_unavailability` describes recurring node lending windows. Configure the corresponding guard schedule and timezone on each node as described in the [handoff](../../../docs/a5-agent-handoff.zh.md).
+- Set `automatic_night_process_stop` to false to disable automatic process stops by the night coordinator. Reservation expiry does not establish that a workload has exited.
+
+The queue distinguishes predicted allocations from assigned cards. Whole-node allocations use the configured card count per node. Use the current offer and actual allocations when claiming or starting a workload.

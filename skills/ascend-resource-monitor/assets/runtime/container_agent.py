@@ -75,7 +75,9 @@ def make_handler(engine, guard=None, queue=None, roster=None):
                 if self.path=='/roster/remove':result=roster.remove(body['request'],body['actor'])
                 elif self.path=='/roster':result=roster.add(body['request'],body['actor'])
                 elif self.path=='/queue/kill':result=queue.submit(body['request'],body['actor'])
-                elif self.path=='/queue/night-stop':result=night_enforcer.stop(body['request'],body['actor'])
+                elif self.path=='/queue/night-stop':
+                    if guard and guard.automatic_paused():raise ControlError(409,'机器借用时段暂停夜间接管')
+                    result=night_enforcer.stop(body['request'],body['actor'])
                 elif self.path=='/whitelist':result=guard.whitelist(body['request'],body['actor'])
                 elif self.path=='/guard/switch':result=guard.set_enabled(body['request'],body['actor'])
                 else:result=engine.stop(body['request'],body['actor'])
