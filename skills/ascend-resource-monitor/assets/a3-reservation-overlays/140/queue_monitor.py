@@ -10,11 +10,13 @@ from urllib.parse import urlsplit
 
 EMPLOYEE = re.compile(r'[a-z][0-9]{8}\Z')
 MAX_FUTURE_SKEW_SECONDS = 15
+from node_unavailability import NodeUnavailability
 
 
 class QueueMonitor:
     def __init__(self, nodes, settings, fetch):
         self.nodes=list(nodes); self.fetch=fetch; self.rows=[]; self.valid=set()
+        self.unavailability=NodeUnavailability(nodes,settings.get('node_unavailability'),settings.get('timezone','UTC'))
         self.sampled=0; self.next_poll=0;self.inventory_times={};self.night_empty={}
         self.night_log=None;self.night_log_error=''
         if settings.get('night_inventory_log_dir'):
@@ -179,9 +181,10 @@ class QueueMonitor:
                     own=other=unknown=False
                     for row in matching:
                         employee=row.get('employee','');name=row.get('name','')
-                        if not EMPLOYEE.fullmatch(employee) or not name or len(name)>100 or any(ord(c)<32 for c in name):
+                        if EMPLOYEE.fullmatch(employee) and employee in allowed:
+                            own=True
+                        elif not EMPLOYEE.fullmatch(employee) or not name or len(name)>100 or any(ord(c)<32 for c in name):
                             unknown=True
-                        elif employee in allowed:own=True
                         else:other=True
                     if not EMPLOYEE.fullmatch(task.get('employee','')):status='reserved_unverified'
                     elif own and other:status='reserved_mixed'
@@ -209,7 +212,7 @@ class QueueMonitor:
         return cards
 
     def classification(self,row, tasks, continuing=(), released=()):
-        if not EMPLOYEE.fullmatch(row['employee']) or not row['name'] or len(row['name'])>100 or any(ord(c)<32 for c in row['name']):
+        if not EMPLOYEE.fullmatch(row['employee']):
             return '待核实'
         matched=any(task['state']=='active' and task['employee']==row['employee']
                     and row['node'] in task['allocations'] for task in tasks)
@@ -218,6 +221,9 @@ class QueueMonitor:
         process_cards=self.cards(row)
         if shared and process_cards is None:return '待核实'
         if shared and process_cards and process_cards <= shared:return '已登记使用'
+        name=row['name']
+        if not name or len(name)>100 or any(ord(c)<32 for c in name):
+            return '待核实'
         cid,_,started=row.get('control_ref','').partition('@')
         if not cid or not started:return '未登记使用（疑似插队）'
         try:start=datetime.fromisoformat(started.replace('Z','+00:00')).timestamp()
@@ -257,6 +263,7 @@ class QueueMonitor:
                         owned.setdefault(node,set()).update(cards)
                         if task['state']=='active':active_owned.setdefault(node,set()).update(cards)
         for row in self.current(now):
+            if self.unavailability.active(row['node'],now):continue
             classification=self.classification(row,state['tasks'],continuing,released)
             if classification=='已登记使用' and state.get('user'):
                 cards=self.cards(row)
@@ -305,7 +312,10 @@ class QueueMonitor:
             alerts.append({'id':'over-allocation:'+node+':'+employee+':'+digest,'kind':'over-allocation',
                            'message':name+'（'+employee+'）在 '+node+' 的 '+ '、'.join(map(str,cards))+' 号卡使用超出其预约范围，占用了你的预约资源，请核对。'})
         valid=self.fresh_nodes(now)
-        return {**state,'alerts':alerts,'card_usage':self.card_usage(state['tasks'],now),
+        usage=self.card_usage(state['tasks'],now)
+        for node in self.nodes:
+            if self.unavailability.active(node,now):usage[node]=['unavailable']*self.capacity
+        return {**state,'alerts':alerts,'card_usage':usage,
                 'process_monitor_errors':[node+' 的进程采集暂不可用，暂停插队判断' for node in self.nodes if node not in valid]}
 
     def metrics(self, tasks, now=None, continuing=(), released=()):
@@ -313,7 +323,7 @@ class QueueMonitor:
         metric=self.prefix+'_queue_process_registration'
         lines=['# HELP '+metric+' Current NPU process registration, joined by node and process_key.', '# TYPE '+metric+' gauge']
         for row in self.current(now):
-            labels={'node':row['node'],'process_key':row['process_key'],'queue_registration':self.classification(row,tasks,continuing,released)}
+            labels={'node':row['node'],'process_key':row['process_key'],'queue_registration':'机器借用时段' if self.unavailability.active(row['node'],now) else self.classification(row,tasks,continuing,released)}
             lines.append(metric+'{'+','.join(k+'='+json.dumps(v,ensure_ascii=False) for k,v in labels.items())+'} 1')
         lines.append('# TYPE '+self.prefix+'_queue_process_source_up gauge')
         for node in self.nodes:

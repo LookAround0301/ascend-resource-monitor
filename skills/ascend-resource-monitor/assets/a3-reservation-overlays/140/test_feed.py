@@ -9,8 +9,9 @@ import unittest
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(Path(os.environ.get('QUEUE_TEST_RUNTIME',ROOT.parent/'runtime'))))
-sys.path.insert(0,str(ROOT.parent/'runtime'))
+sys.path.insert(0, str(ROOT.parent / 'runtime'))
+# Keep deferred imports such as queue_group_alerts on the selected A3 site.
+sys.path.insert(0, os.environ.get('QUEUE_TEST_RUNTIME', str(Path(__file__).resolve().parent)))
 from queue_store import QueueStore
 from queue_unified import UnifiedQueue
 from queue_monitor import QueueMonitor

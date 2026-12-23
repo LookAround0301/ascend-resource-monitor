@@ -63,6 +63,42 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
         if len(set(names))!=1:raise ControlError(409,'两台机器的人员姓名不一致，请联系管理员核实')
         return {'employee':employee,'name':names[0]}
 
+    whitelist_status_cache={}
+    whitelist_status_lock=asyncio.Lock()
+
+    async def require_personnel_whitelist(employee, name):
+        if settings.get('require_personnel_whitelist') is not True:return
+        from personnel_roster import personnel
+        employee,name=personnel(employee,name)
+        key=(employee,name)
+        if key not in whitelist_status_cache and len(whitelist_status_cache)>=512:
+            whitelist_status_cache.pop(next(iter(whitelist_status_cache)))
+        try:
+            try:matched=await allowed_person(employee)
+            except ControlError as error:
+                if error.status==404:
+                    raise ControlError(403,'该工号不在 A3 139／140 预约白名单中，无法登录或预约，请联系管理员添加') from error
+                raise
+            if matched['name']!=name:
+                raise ControlError(403,'姓名与人员白名单不一致，请用白名单登记的姓名重新登录')
+        except ControlError as error:
+            whitelist_status_cache[key]=(time.monotonic()+5,False,error.message)
+            raise
+        else:
+            whitelist_status_cache[key]=(time.monotonic()+30,True,'')
+            return matched['name']
+
+    async def reservation_eligibility(person):
+        if not person or not person.get('registered'):return False,''
+        key=(person['employee'],person['name'])
+        async with whitelist_status_lock:
+            cached=whitelist_status_cache.get(key)
+            if not cached or cached[0]<=time.monotonic():
+                try:await require_personnel_whitelist(*key)
+                except ControlError as error:return False,error.message
+                cached=whitelist_status_cache[key]
+            return cached[1:]
+
     async def allowed_search(query):
         from personnel_roster import personnel
         if not isinstance(query,str):raise ControlError(400,'请输入工号或姓名')
@@ -131,7 +167,7 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
             return names_cache['names']
 
     strict_nights=settings.get('strict_nights') is True
-    unified=UnifiedQueue(store, config['nodes'], settings.get('reservation_buffer_seconds',600), settings.get('timezone','UTC'), settings.get('daily_reset',False), settings.get('cards_per_node',8),strict_nights,settings.get('overtime_control') is True,settings.get('normal_priority') is True,settings.get('normal_max_seconds',7200),settings.get('night_carryover_cutoff_hour'),settings.get('missed_claim_limit',0),settings.get('midnight_separation') is True) if settings.get('unified_queue') is True else None
+    unified=UnifiedQueue(store, config['nodes'], settings.get('reservation_buffer_seconds',600), settings.get('timezone','UTC'), settings.get('daily_reset',False), settings.get('cards_per_node',8),strict_nights,settings.get('overtime_control') is True,settings.get('normal_priority') is True,settings.get('normal_max_seconds',7200),settings.get('night_carryover_cutoff_hour'),settings.get('missed_claim_limit',0),settings.get('midnight_separation') is True,normal_reservation_limit=settings.get('normal_reservation_limit',5),node_unavailability=settings.get('node_unavailability'),normal_enqueue_daytime_only=settings.get('normal_enqueue_daytime_only') is True) if settings.get('unified_queue') is True else None
     if unified and settings.get('agent_reservations_enabled') is True:
         from queue_agent import initialize_events
         initialize_events(store)
@@ -270,6 +306,9 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                 if operation=='state':
                     state=unified.view(person) if unified else {**store.view(person),'nodes':list(config['nodes']),'server_time':time.time(),'auto_match_employee':auto is not None}
                     state['agent_reservations_enabled']=bool(unified and settings.get('agent_reservations_enabled') is True)
+                    if unified and settings.get('require_personnel_whitelist') is True:
+                        state['whitelist_required']=True
+                        state['reservation_allowed'],state['reservation_block_reason']=await reservation_eligibility(person)
                     if monitor:state=monitor.decorate(state,unified.continuing(),unified.released_usage())
                     if coordinator:state['process_monitor_errors'].extend(coordinator.status)
                     if monitor and monitor.night_log_error:state['process_monitor_errors'].append(monitor.night_log_error)
@@ -280,7 +319,7 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                         state['normal_priority']=unified.normal_priority
                         state['midnight_separation']=unified.midnight_separation
                         if unified.midnight_separation and request.headers.get('X-A5-Queue-UI-Version')!=QUEUE_UI_VERSION:
-                            state.setdefault('process_monitor_errors',[]).append('页面已更新，请刷新页面：普通预约跨午夜截短，00:00–09:00 暂停开始；夜间预约 00:00 后开始并于 09:00 结束登记。')
+                            state.setdefault('process_monitor_errors',[]).append('页面已更新，请刷新页面：请查看最新预约规则。')
                         if unified.normal_priority and request.headers.get('X-A5-Queue-UI-Version')!=QUEUE_UI_VERSION:
                             state.setdefault('process_monitor_errors',[]).append('页面已更新，请刷新页面加载最新版本。普通任务须在午夜 0 点前开始，最晚凌晨 1 点自动结束登记；夜间预约接管时清理预约卡位上的非预约容器。')
                         names=await shared_names(employee for row in state['tasks'] for employee in row['allowed_employees'])
@@ -329,7 +368,9 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                     while history and history[0]<now-300:history.popleft()
                     if len(history)>=maximum:raise ControlError(429,'尝试次数过多，请五分钟后重试')
                 for key,_ in keys:limits[key].append(now)
-                if unified:token=await asyncio.to_thread(store.login_without_password,data.get('employee'),data.get('name'))
+                if unified:
+                    verified_name=await require_personnel_whitelist(data.get('employee'),data.get('name'))
+                    token=await asyncio.to_thread(store.login_without_password,data.get('employee'),data.get('name'),verified_name=verified_name)
                 elif operation=='register':token=await asyncio.to_thread(store.register,data.get('employee'),data.get('name'),data.get('password'))
                 else:token=await asyncio.to_thread(store.login,data.get('employee'),data.get('password'))
                 response=web.json_response({'message':'登录成功'})
@@ -352,6 +393,9 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                 # deployment that has not upgraded yet.
                 set_session_cookie(response,request,'');return response
             if unified:
+                if person.get('registered') and (operation in ('enqueue','unified-avoid-default','agent-enqueue','unified-resources','unified-urgent','unified-backfill','unified-avoid','unified-allowed') or (operation in ('unified-action','agent-action') and data.get('action') in ('claim','extend'))):
+                    # Always re-read the authoritative rosters for writes; UI status is only a cache.
+                    await require_personnel_whitelist(person['employee'],person['name'])
                 if operation in ('unified-allowed-lookup','unified-allowed-search','unified-allowed-names','unified-allowed'):
                     if not person.get('registered'):raise ControlError(401,'请先登录预约申请人的个人账号')
                     job=data.get('job')
@@ -382,12 +426,27 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                     names_cache['until']=0
                     event(person,'unified_allowed_'+str(change),job=job)
                     return web.json_response({'message':'已更新该预约的允许用户'})
+                if operation=='unified-avoid-default':
+                    if not person.get('registered'):raise ControlError(401,'请先登录个人账号')
+                    if data.get('confirmed') is not True:raise ControlError(400,'请先确认操作')
+                    slots=unified.set_default_avoid_slots(person,data.get('avoid_slots'),data.get('avoid_full_duration'))
+                    event(person,'unified_avoid_default')
+                    return web.json_response({'message':'已保存为我的默认避开时段，新建普通预约时自动使用','default_avoid_slots':slots,'default_avoid_full_duration':unified.default_avoid_full_duration(person)})
                 if operation=='unified-avoid':
                     if not person.get('registered'):raise ControlError(401,'请先登录个人账号')
                     if data.get('confirmed') is not True:raise ControlError(400,'请先确认操作')
-                    unified.update_avoid_slots(person,data.get('job'),data.get('avoid_slots'))
-                    event(person,'unified_avoid',job=data.get('job'))
-                    return web.json_response({'message':'已更新避开时段，预计开始时间已重新计算'})
+                    unified.update_avoid_slots(person,data.get('job'),data.get('avoid_slots'),data.get('save_as_default',False),data.get('avoid_full_duration'))
+                    event(person,'unified_avoid',job=data.get('job'),save_as_default=data.get('save_as_default',False))
+                    return web.json_response({'message':'已更新避开时段，预计开始时间已重新计算'+('；已保存为我的默认，新建普通预约时自动使用' if data.get('save_as_default') else '')})
+                if operation=='unified-resources':
+                    if not (person.get('registered') or person.get('admin')):raise ControlError(401,'请先登录')
+                    if data.get('confirmed') is not True:raise ControlError(400,'请先确认操作')
+                    disabled_backfill=unified.update_reservation(person,data.get('job'),data)
+                    event(person,'unified_resources',job=data.get('job'),machine=data.get('machine'),
+                          cards=data.get('cards'),requested_seconds=data.get('requested_seconds'))
+                    message='已保存预约，保留原排队顺位'
+                    if disabled_backfill:message+='。新时长低于原插空下限，已关闭本次插空'
+                    return web.json_response({'message':message})
                 if operation=='unified-backfill':
                     if not person.get('registered'):raise ControlError(401,'请先登录个人账号')
                     if data.get('confirmed') is not True:raise ControlError(400,'请先确认操作')
@@ -462,14 +521,16 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                         if set(data)!={'operation','request'}:raise ControlError(400,'无效预约请求')
                         result=await asyncio.to_thread(agent_command,unified,store,dict(
                             mode='agent_execute',employee=person['employee'],request=data['request'],
-                            operation=operation_id,expires=time.time()+300))
+                            operation=operation_id,expires=time.time()+300),
+                            block_morning=settings.get('agent_morning_booking_block') is True)
                         try:event(person,'agent_enqueue',job=result['job'],operation=operation_id)
                         except Exception:logging.error('Agent reservation secondary audit unavailable; receipt persisted')
                     return web.json_response(result,headers={'Cache-Control':'no-store'})
                 if operation=='enqueue':
                     if not person['registered']:raise ControlError(400,'提交预约前请先登录个人账号')
-                    event(person,'enqueue_unified')
-                    job=unified.enqueue(person,data)
+                    job=await asyncio.to_thread(unified.enqueue,person,data)
+                    try:event(person,'enqueue_unified',job=job)
+                    except Exception:logging.error('Reservation secondary audit unavailable; reservation persisted')
                     message=('已提交夜间预约；普通任务优先，开始时间可能顺延' if unified.normal_priority and data.get('night') is True else '已加入统一队列')
                     return web.json_response({'message':message,'job':job})
                 if operation=='unified-action':
@@ -539,7 +600,9 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
                     raise
                 return web.json_response({'message':'停止请求已提交，正在核实结果；任务停止成功后才会释放队列','operation_id':payload['operation_id'],'node':row['node'],'state':result['state']})
             raise ControlError(404,'未知接口')
-        except ControlError as e:return web.json_response({'message':e.message},status=e.status,headers={'Cache-Control':'no-store'})
+        except ControlError as e:
+            message=e.message
+            return web.json_response({'message':message},status=e.status,headers={'Cache-Control':'no-store'})
         except (ValueError,TypeError,KeyError):return web.json_response({'message':'参数无效，请刷新后重试'},status=400)
         except Exception:return web.json_response({'message':'操作结果暂不能确认，请刷新队列核实，不要连续提交'},status=503)
 

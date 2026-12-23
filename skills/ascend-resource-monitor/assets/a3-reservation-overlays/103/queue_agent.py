@@ -1,6 +1,7 @@
 """Idempotent agent operations and durable reservation events."""
 import copy
 from contextlib import closing
+from datetime import datetime
 import hashlib
 import json
 import math
@@ -12,11 +13,11 @@ from control_common import ControlError
 from queue_mobile import HEX32, TransactionStore
 EMPLOYEE=re.compile(r'(?:[a-z][0-9]{8}|[a-z]wx[0-9]{7}|p_[a-z][a-z0-9_]{0,31})\Z')
 
-FIELDS = {'machine','cards','night','not_before','requested_seconds','avoid_slots',
+FIELDS = {'machine','cards','night','not_before','requested_seconds','avoid_slots','avoid_full_duration',
           'backfill_min_seconds'}
 
 
-def command(unified, store, payload):
+def command(unified, store, payload, *, block_morning=False):
     if set(payload) - {'mode','employee','request','operation','expires'}:
         raise ControlError(400, '无效预约请求')
     mode, employee, data = payload.get('mode'), payload.get('employee'), payload.get('request')
@@ -31,7 +32,7 @@ def command(unified, store, payload):
             operation TEXT PRIMARY KEY,employee TEXT NOT NULL,fingerprint TEXT NOT NULL,
             result TEXT NOT NULL,created REAL NOT NULL)''')
         account=db.execute('SELECT id,employee,name FROM accounts WHERE employee=?',(employee,)).fetchone()
-        if account is None:raise ControlError(403,'请先在 A5 网页登录并建立个人账号')
+        if account is None:raise ControlError(403,'请先在 A3 网页登录并建立个人账号')
         user=dict(account,admin=False,registered=True)
         if mode=='agent_execute':
             operation,expires=payload.get('operation'),payload.get('expires')
@@ -44,6 +45,8 @@ def command(unified, store, payload):
                     raise ControlError(409,'预约请求编号已被其他请求使用')
                 return json.loads(old['result'])
             if not now<expires<=now+301:raise ControlError(409,'确认已过期，请重新申请')
+        if block_morning and datetime.fromtimestamp(time.time(),unified.timezone).hour==9:
+            raise ControlError(403,'北京时间 09:00–10:00 暂停 Agent 新建预约，请在 10:00 后提交。')
         queue=copy.copy(unified);queue.store=TransactionStore(db)
         if mode=='agent_preview':db.execute('SAVEPOINT agent_preview')
         try:

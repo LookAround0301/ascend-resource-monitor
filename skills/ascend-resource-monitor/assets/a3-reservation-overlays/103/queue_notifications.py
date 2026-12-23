@@ -79,8 +79,9 @@ def task_events(row,now,state):
 
 def release_alert(release,unified):
     prefix=('夜间预约已到上午 '+f'{int(unified.night_carryover_cutoff_hour):02d}:{int(unified.night_carryover_cutoff_hour*60)%60:02d} 截止时间' if release['reason']=='night-cutoff'
+            else '预约已到避开时段' if release['reason']=='avoid-cutoff'
             else ('已到北京时间 02:00 截止时间' if getattr(unified,'midnight_separation',False) else '已到凌晨 1 点截止时间') if release['reason']=='cutoff' else '预约超时超过 10 分钟')
-    suffix=('登记释放本身不会停止容器；如果预约卡进入夜间接管，将按夜间规则清理。'
+    suffix=('登记释放不会停止容器，请自行停止任务并释放资源。'
             if unified.normal_priority else '容器和实际任务不会自动停止，请自行检查并停止任务。')
     return dict(id='overtime-release:'+release['job'],kind='overtime-release',
                 message=prefix+'，登记已自动释放；'+suffix,occurred_at=release['released_at'])
@@ -141,7 +142,7 @@ def build_feed(unified,store,monitor):
             row['can_claim']=(row['mine'] or row['collaborator']) and row['state']=='ready'
             rows.append(row)
         alerts=unified.alerts(context['rows'],user,now,context['reset'],
-                              context['blocked'],context['dependent'],context['joint'])
+                              context['blocked'],context['dependent'],context['joint'],context['extended'])
         # Existing next-in-line alert selection matches account IDs. Include the
         # same alert for each explicitly registered collaborator of that waiter.
         for row in rows:
@@ -149,7 +150,7 @@ def build_feed(unified,store,monitor):
                 continue
             owner=dict(id=owners[row['id']],employee=row['employee'])
             for alert in unified.alerts(context['rows'],owner,now,None,
-                    context['blocked'],context['dependent'],context['joint']):
+                    context['blocked'],context['dependent'],context['joint'],context['extended']):
                 if alert['id'].endswith(':next:'+row['id']) or alert['id'].endswith(':dependent-next:'+row['id']):
                     alerts.append(alert)
         for release in releases:
@@ -191,7 +192,8 @@ def build_feed(unified,store,monitor):
         events.extend(unique.values())
     from queue_group_alerts import violations
     extensions=[dict(id=r['id'],employee=r['employee'],name=r['name'],at=r['at'],**json.loads(r['payload']))
-                for r in history if r['kind']=='extension']
+                for r in history if r['kind']=='extension'
+                and set(json.loads(r['payload']).get('allocations',{}))<=set(base['nodes'])]
     return dict(version=1,generated_at=now,recipients=sorted(people),events=events,
                 violations=violations(monitor,base['tasks'],continuing,releases,now),extensions=extensions,
                 fresh_nodes=sorted(monitor.fresh_nodes(now)) if monitor else [])

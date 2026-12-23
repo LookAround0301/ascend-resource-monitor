@@ -1,15 +1,19 @@
 """Opt-in, persistent container enforcement for NPU jobs with unmapped IDs."""
 import copy
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
+import signal
+import select
 import threading
 import time
 import urllib.request
+from zoneinfo import ZoneInfo
 
 from control_common import CONTAINER_ID, ControlError
-from process_exporter import employee_name_for, parse_stat, CONTAINER
+from process_exporter import employee_name_for, guard_display_start, guard_policy, parse_stat, CONTAINER
 
 EMPLOYEE = re.compile(r'(?:[a-z][0-9]{8}|[a-z]wx[0-9]{7}|p_[a-z][a-z0-9_]{0,31})\Z')
 LABEL = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*")')
@@ -20,9 +24,12 @@ def current_process(row):
         proc = Path('/proc') / str(row['pid'])
         ticks = parse_stat((proc/'stat').read_text())['start_ticks']
         boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()[:12]
-        match = CONTAINER.search((proc/'cgroup').read_text())
+        cgroup = (proc/'cgroup').read_text()
+        match = CONTAINER.search(cgroup)
+        container = row.get('container_id', '')
         return (row['process_key'] == f'{boot}:{row["pid"]}:{ticks}'
-                and match is not None and match.group(1) == row['container_id'])
+                and ((container and match is not None and match.group(1) == container)
+                     or (not container and match is None and 'kubepods' not in cgroup)))
     except (OSError, ValueError, KeyError, IndexError): return False
 
 
@@ -97,6 +104,8 @@ class ContainerGuard:
     def __init__(self, engine, candidates=None, identity_check=None):
         self.engine = engine
         self.config = engine.config['guard']
+        from node_unavailability import NodeUnavailability
+        self.unavailability=NodeUnavailability([engine.config['node']],self.config.get('node_unavailability'),self.config.get('timezone','UTC'))
         if self.config.get('unknown_npu_action', 'process') not in ('process', 'container'):
             raise ValueError('Invalid unknown NPU action')
         self.path = Path(self.config['state_file'])
@@ -106,15 +115,17 @@ class ContainerGuard:
             raise ValueError('Invalid container guard state')
         if 'enabled' in self.state and type(self.state['enabled']) is not bool:
             raise ValueError('Invalid container guard enabled state')
+        guard_display_start(self.state)
         for cid, entry in self.state['entries'].items():
             if not CONTAINER_ID.fullmatch(cid) or not isinstance(entry, dict) or type(entry.get('whitelisted')) is not bool:
                 raise ValueError('Invalid container guard entry')
         self.candidates = candidates or (lambda: load_candidates(self.config))
         self.identity_check = identity_check or current_process
-        self.unknown_candidates = lambda: load_unknown_candidates(self.config)
         self.error = ''
         self.last_scan = 0
         self.next_discovery = 0
+        self.unknown_candidates = lambda: load_unknown_candidates(self.config)
+        self.unknown_terminated = {}
         self.stopped = threading.Event()
 
     def save(self):
@@ -143,6 +154,9 @@ class ContainerGuard:
     def entries(self):
         return self.state['entries']
 
+    def automatic_paused(self):
+        return self.unavailability.active(self.engine.config['node'],time.time())
+
     def enabled(self):
         # Legacy installations retain their explicit configuration until switched.
         return self.state.get('enabled', self.config.get('enabled') is True)
@@ -150,7 +164,7 @@ class ContainerGuard:
     def policy(self, cid):
         entry = self.entries().get(cid)
         if not entry: return '未标记'
-        return '白名单' if entry['whitelisted'] or entry.get('personnel_whitelisted') else ('持续拦截' if entry.get('marked_at') else '未知工号容器拦截' if entry.get('unknown_container_interception') else '未标记')
+        return guard_policy(entry)
 
     def personnel_exempt(self, cid, entry):
         allowed = False
@@ -173,7 +187,9 @@ class ContainerGuard:
 
     def snapshot(self):
         with self.engine.lock:
-            return {'node': self.engine.config['node'], 'enabled': self.enabled(), 'unknown_npu_processes':self.config.get('unknown_npu_processes') is True, 'unknown_npu_action':self.config.get('unknown_npu_action','process'),
+            return {'node': self.engine.config['node'], 'enabled': self.enabled(), 'automatic_paused': self.automatic_paused(),
+                    'unknown_npu_processes':self.config.get('unknown_npu_processes') is True,
+                    'unknown_npu_action':self.config.get('unknown_npu_action','process'),
                     'last_scan': self.last_scan, 'error': self.error,
                     'entries': [{'container_id': cid, **copy.deepcopy(entry), 'policy': self.policy(cid)}
                                 for cid, entry in self.entries().items()]}
@@ -248,11 +264,13 @@ class ContainerGuard:
             self.engine.write_audit({'action': 'container.guard.mark', 'node': self.engine.config['node'],
                                      'container_id': cid, 'employee_ids': ids, 'npu_pids': matching,
                                      'reason': 'employee-id-without-roster-name', 'result': 'requested'})
-            self.entries()[cid] = {'container': info.get('Name', '').lstrip('/'), 'employee_ids': ids,
-                                   'marked_at': time.time(), 'whitelisted': False, 'last_result': '已标记'}
+            entry = self.entries().setdefault(cid, {})
+            entry.update(container=info.get('Name', '').lstrip('/'), employee_ids=ids,
+                         marked_at=time.time(), whitelisted=False, last_result='已标记')
             self.save()
 
     def enforce(self, cid, entry):
+        if self.automatic_paused():return
         if entry['whitelisted'] or not entry.get('marked_at'): return
         if self.personnel_exempt(cid, entry): return
         try: info = self.engine.docker.inspect(cid)
@@ -275,8 +293,10 @@ class ContainerGuard:
                  'actor': {'id': 'container-guard', 'login': 'container-guard'}, 'reason': 'persistent-block'}
         self.engine.write_audit({**event, 'result': 'requested'})
         entry.update(attempted_start=started, last_result='停止结果待核实', attempted_at=time.time())
+        self.record_display(entry, 'container', '停止结果待核实', new_attempt=True)
         self.save()  # durable intent before Docker, also across daemon restarts
         try:
+            if self.automatic_paused():return
             self.engine.docker.stop(cid)
             try:
                 stopped = not self.engine.docker.inspect(cid).get('State', {}).get('Running')
@@ -284,13 +304,35 @@ class ContainerGuard:
                 if e.status != 404: raise
                 stopped = True
             entry['last_result'] = '已自动停止' if stopped else '停止结果待核实'
+            self.record_display(entry, 'container', entry['last_result'], completed=stopped)
             self.engine.write_audit({**event, 'result': 'stopped' if stopped else 'state-changed'})
         except Exception:
             self.engine.write_audit({**event, 'result': 'uncertain'})
         self.save()
 
+    def record_display(self, entry, kind, result, new_attempt=False, completed=False, pid=None, signal_name=None, now=None):
+        now = time.time() if now is None else now
+        period_start = guard_display_start(self.state, now)
+        if period_start is None:
+            return
+        record = entry.get('daily_interception', {})
+        if record.get('period_start') != period_start:
+            record = {'period_start': period_start, 'attempts': 0, 'process_signals': 0, 'container_stops': 0}
+            entry['daily_interception'] = record
+        record['attempts'] += int(new_attempt)
+        count_name = 'process_signals' if kind == 'process' else 'container_stops'
+        record[count_name] += int(completed)
+        timestamp = datetime.fromtimestamp(now, ZoneInfo(self.state['display_reset']['timezone'])).strftime('%m-%d %H:%M:%S %Z')
+        detail = f'PID {pid} · {signal_name} {result}' if kind == 'process' else result
+        counter = '发送' if kind == 'process' else '停止'
+        record.update(last_at=now, kind=kind,
+                      result=f"{timestamp} · {detail} · 本期{counter} {record[count_name]} 次")
+
     def scan(self):
         with self.engine.lock:
+            if self.automatic_paused():
+                self.last_scan=time.time()
+                return
             if self.stopped.is_set(): raise RuntimeError('Guard state writes failed')
             if time.monotonic() >= self.next_discovery:
                 self.next_discovery = time.monotonic() + 10
@@ -306,9 +348,62 @@ class ContainerGuard:
             self.last_scan = time.time()
 
     def enforce_unknown(self):
-        return self.enforce_unknown_containers()
+        if self.automatic_paused():return
+        if self.config.get('unknown_npu_action', 'process') == 'container':
+            return self.enforce_unknown_containers()
+        if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+            raise RuntimeError('Safe PID handles unavailable')
+        rows = self.unknown_candidates()
+        npu = self.engine.get_npu()
+        seen = set()
+        for row in rows:
+            cid, pid, key = row['container_id'], row['pid'], row['process_key']
+            if not key or pid not in npu: continue
+            if cid:
+                entry = self.entries().get(cid, {})
+                if entry.get('whitelisted') or entry.get('personnel_whitelisted'): continue
+                info = self.engine.docker.inspect(cid)
+                if (info.get('Id') != cid or self.protected(info)
+                        or not info.get('State', {}).get('Running')
+                        or info['State'].get('StartedAt') != row['started_at']
+                        or pid not in self.engine.docker.pids(cid)): continue
+            if not self.identity_check(row): continue
+            seen.add(key)
+            prior = self.unknown_terminated.get(key)
+            if prior is not None and time.monotonic() - prior < 5: continue
+            try: fd = os.pidfd_open(pid)
+            except ProcessLookupError: continue
+            try:
+                if not self.identity_check(row): continue
+                poll = select.poll(); poll.register(fd, select.POLLIN)
+                if poll.poll(0): continue
+                sig = signal.SIGTERM if prior is None else signal.SIGKILL
+                event = {'action':'process.guard.stop', 'node':self.engine.config['node'],
+                         'container_id':cid, 'pid':pid, 'process_key':key,
+                         'reason':'no-employee-evidence', 'signal':sig.name}
+                self.engine.write_audit({**event, 'result':'requested'})
+                if cid:
+                    self.record_unknown_interception(row, info, sig.name, '待核实', new_attempt=True)
+                try:
+                    if self.automatic_paused():return
+                    signal.pidfd_send_signal(fd, sig)
+                except ProcessLookupError:
+                    if cid:
+                        self.record_unknown_interception(row, info, sig.name, '进程已退出')
+                    continue
+                except Exception:
+                    if cid:
+                        self.record_unknown_interception(row, info, sig.name, '发送失败或结果未确认')
+                    raise
+                self.unknown_terminated[key] = time.monotonic()
+                if cid:
+                    self.record_unknown_interception(row, info, sig.name, '已发送')
+                self.engine.write_audit({**event, 'result':'signal-sent'})
+            finally: os.close(fd)
+        self.unknown_terminated = {k:v for k,v in self.unknown_terminated.items() if k in seen}
 
     def enforce_unknown_containers(self):
+        if self.automatic_paused():return
         """Stop a verified unknown NPU owner's container once per observed instance."""
         if self.config.get('unknown_npu_action') != 'container':
             raise ValueError('Unknown container stops require explicit configuration')
@@ -379,6 +474,7 @@ class ContainerGuard:
                 self.record_display(entry, 'container', entry['last_result'], new_attempt=True)
             self.save()  # An uncertain state write must prevent the Docker action.
             try:
+                if self.automatic_paused():return
                 self.engine.docker.stop(cid)
                 try: stopped = self.engine.docker.inspect(cid).get('State',{}).get('Running') is False
                 except ControlError as error:
@@ -400,6 +496,29 @@ class ContainerGuard:
         self.engine.write_audit({'action':'container.guard.stop', 'node':self.engine.config['node'],
             'container_id':cid, 'container':entry['container'], 'started_at':record['container_started_at'],
             'reason':'no-employee-evidence', 'result':'stopped' if stopped else 'state-changed'})
+        self.save()
+
+    def record_unknown_interception(self, row, info, signal_name, result, new_attempt=False):
+        """Persist a bounded process-action summary without marking a container stop."""
+        now = time.time()
+        entry = self.entries().setdefault(row['container_id'], {
+            'container': info.get('Name', '').lstrip('/'),
+            'employee_ids': [], 'marked_at': None, 'whitelisted': False,
+        })
+        record = entry.setdefault('unknown_interception', {'first_at': now, 'attempts': 0, 'signals_sent': 0})
+        if new_attempt:
+            record['attempts'] += 1
+        if result == '已发送':
+            record['signals_sent'] += 1
+        record.update(last_at=now, pid=row['pid'], process_key=row['process_key'],
+                      container_started_at=row['started_at'], signal=signal_name, result=result)
+        self.record_display(entry, 'process', result, new_attempt=new_attempt, completed=result == '已发送',
+                            pid=row['pid'], signal_name=signal_name, now=now)
+        entry['container'] = info.get('Name', '').lstrip('/')
+        if not entry.get('marked_at'):
+            timestamp = time.strftime('%m-%d %H:%M:%S UTC', time.gmtime(now))
+            entry['last_result'] = (f"{timestamp} · PID {row['pid']} · {signal_name} {result}"
+                                    f" · 累计发送 {record['signals_sent']} 次")
         self.save()
 
     def run(self):

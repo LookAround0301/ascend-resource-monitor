@@ -109,9 +109,12 @@ def plan(nodes, busy, jobs, now, buffer_seconds=600):
         candidates = {earliest}
         candidates.update((direct if job.get('night') else end) for _, _, _, end, direct, _, _ in intervals
                           if math.isfinite(direct if job.get('night') else end) and (direct if job.get('night') else end) >= earliest)
-        avoid=job.get('avoid_windows',())
+        avoid=sorted(job.get('avoid_windows',()))
+        whole=job.get('avoid_full_duration',False)
+        if whole:
+            candidates.update(end for _,end in avoid if end>=earliest)
         def next_permitted(value):
-            for begin,end in sorted(avoid):
+            for begin,end in avoid:
                 if begin<=value<end:value=end
             return value
         raw_candidates=candidates
@@ -142,6 +145,8 @@ def plan(nodes, busy, jobs, now, buffer_seconds=600):
                         truncation_sources.setdefault(duration,[]).extend((node,frozenset(cards)) for node,cards in prior['allocations'].items())
             for candidate_seconds in sorted(durations,reverse=True):
                 if job.get('finish_before') and start+candidate_seconds>job['finish_before']:
+                    continue
+                if whole and any(start<end and start+candidate_seconds>begin for begin,end in avoid):
                     continue
                 available=options(job,start,candidate_seconds)
                 if candidate_seconds<seconds:
