@@ -64,13 +64,51 @@ def guard_display_start(state, now=None):
     return start.timestamp()
 
 
-def guard_metrics(path):
+class GuardDockerView:
+    """Read only identity and state. This cache never drives guard enforcement."""
+
+    def __init__(self):
+        self.snapshot = ({}, False, 0.0)
+
+    def refresh(self):
+        try:
+            result = subprocess.run(
+                ['docker', '-H', 'unix:///var/run/docker.sock', 'ps', '--all', '--no-trunc',
+                 '--format', '{{.ID}}|{{.Names}}|{{.State}}'],
+                capture_output=True, text=True, check=True, timeout=4)
+            containers = {}
+            for line in result.stdout.splitlines():
+                cid, name, status = line.split('|')
+                if (not re.fullmatch('[0-9a-f]{64}', cid) or cid in containers
+                        or not name.strip() or not re.fullmatch('[a-z]+', status)):
+                    raise ValueError('Invalid Docker inventory')
+                containers[cid] = (name.lstrip('/'), status)
+            # An empty successful list is authoritative. Never publish a partial list.
+            self.snapshot = (containers, True, time.monotonic())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            containers, _, checked = self.snapshot
+            self.snapshot = (containers, False, checked)
+
+    def read(self):
+        containers, ok, checked = self.snapshot
+        return containers, ok and time.monotonic() - checked < 30
+
+    def watch(self, stop):
+        while not stop.wait(10):
+            self.refresh()
+
+
+def guard_metrics(path, docker_view=None):
     if not path: return []
     try:
         state = json.loads(Path(path).read_text(encoding='utf-8'))
         if state.get('version') != 1: raise ValueError('Invalid guard state')
         display_start = guard_display_start(state)
-        result = ['# TYPE ascend_container_guard_info gauge']
+        containers, fresh = docker_view.read() if docker_view is not None else ({}, False)
+        result = ['# TYPE ascend_container_guard_info gauge',
+                  '# TYPE ascend_container_guard_live_info gauge',
+                  '# TYPE ascend_container_guard_docker_read_success gauge',
+                  'ascend_container_guard_docker_read_success ' + str(int(fresh))]
         for cid, entry in state['entries'].items():
             if not re.fullmatch('[0-9a-f]{64}', cid): continue
             display = entry.get('daily_interception', {})
@@ -84,6 +122,11 @@ def guard_metrics(path):
                       'employee_ids': employee_ids,
                       'guard_result': display.get('result', '') if display_start is not None else entry.get('last_result', '')}
             result.append('ascend_container_guard_info{' + ','.join(k+'='+json.dumps(str(v)[:512], ensure_ascii=False) for k,v in labels.items()) + '} 1')
+            if cid in containers and policy in ('持续拦截', '未知工号进程拦截', '未知工号容器拦截'):
+                name, status = containers[cid]
+                live = dict(labels, container=name, container_status=status if fresh else 'unverified')
+                fields = ','.join(k+'='+json.dumps(str(v)[:512], ensure_ascii=False) for k,v in live.items())
+                result.append('ascend_container_guard_live_info{' + fields + '} 1')
         return result + ['ascend_container_guard_state_read_success 1']
     except (OSError, ValueError, KeyError, TypeError):
         return ['ascend_container_guard_state_read_success 0']
@@ -206,6 +249,7 @@ class Inventory:
         self.body = b""
         self.last_success = 0
         self.stop = threading.Event()
+        self.guard_view = GuardDockerView() if getattr(args, 'guard_state', None) else None
 
     def refresh_containers(self):
         if time.monotonic() - self.last_container_refresh < 30:
@@ -356,7 +400,7 @@ class Inventory:
         for values, codes in groups.items():
             pairs = [key + '=' + json.dumps(value, ensure_ascii=False) for key, value in zip(SUMMARY_LABELS, values)]
             body.append('ascend_process_group_origin{' + ','.join(pairs) + '} ' + str(summarize_origin(codes)))
-        body.extend(guard_metrics(getattr(self.args, 'guard_state', None)))
+        body.extend(guard_metrics(getattr(self.args, 'guard_state', None), self.guard_view))
         self.body = ("\n".join(metric_lines(body, getattr(self.args, 'metric_prefix', 'ascend'))) + "\n").encode("utf-8")
         self.last_success = time.time()
         return {"rows": len(rows), "truncated": total > len(rows), "duration_seconds": time.monotonic() - start}
@@ -381,6 +425,9 @@ def main():
     parser.add_argument("--metric-prefix", default="ascend", help="Metric prefix matching the existing Prometheus queries")
     args = parser.parse_args()
     inventory = Inventory(args)
+    if inventory.guard_view is not None:
+        inventory.guard_view.refresh()
+        threading.Thread(target=inventory.guard_view.watch, args=(inventory.stop,), daemon=True).start()
     inventory.sample()
 
     class Handler(BaseHTTPRequestHandler):

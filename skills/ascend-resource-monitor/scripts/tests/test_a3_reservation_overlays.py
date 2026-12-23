@@ -17,5 +17,6 @@ class SiteReservationTests(unittest.TestCase):
                 if os.environ.get('PYTHONPATH'):
                     paths.append(os.environ['PYTHONPATH'])
                 env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths), A3_TEST_SITE=site)
-                subprocess.run([sys.executable, '-m', 'unittest', '-v', 'test_reservations'],
+                subprocess.run([sys.executable, '-m', 'unittest', '-v',
+                                'test_reservations', 'test_monitor_view'],
                                cwd=sites, env=env, check=True)

@@ -39,4 +39,16 @@ Configure the same time zone and matching `node_unavailability` rules in the pro
 
 A continuous loan starts once and ends at local midnight after the inclusive `through_date`. Use `end` of `24:00` for this mode. For a recurring daily window, omit `continuous` and specify a same-day interval such as `08:00` to `14:00`. During a loan the scheduler excludes the affected cards, the monitor labels them unavailable and the guard pauses automatic enforcement without changing its saved switch.
 
-Run `python tools/check.py` from the repository root. The A3 overlay checks use separate interpreters, temporary databases and mock roster responses for both sites.
+## Card ranges and live container status
+
+Both site tables group consecutive cards per machine for planned and actual allocations. A partial allocation can read `0-7卡` or `0-3、6、8-11卡`. A full node still reads `整机`. Formatting sorts a copy of the IDs and leaves scheduling data unchanged.
+
+The A3 process exporter matches eligible guard records to the local Docker inventory by full container ID. It reads the current name and state of running and stopped containers every ten seconds. A successful refresh removes deleted IDs from the table. A replacement with the same name has its own ID. The exporter keeps the original guard metric, persistent records and whitelist behavior intact.
+
+1. Update the process exporter on both nodes using the matching site directory. Keep the existing `--guard-state`, metric prefix, service identity and access to the local Docker socket. Verify `ascend_container_guard_docker_read_success` and `ascend_container_guard_state_read_success` are both 1 on each node. Substitute the configured metric prefix if needed.
+2. From this directory, render a separate copy of the site's current dashboard with `python guard_dashboard.py overview.json overview.live.json`. Use a work directory outside the Grafana provisioning folder. The renderer accepts the two A3 dashboard UIDs, preserves the management link and node filter, and refuses to overwrite an output file.
+3. Review the result, back up the original dashboard and replace the provisioned file. The table queries `ascend_container_guard_live_info` and separates **运行状态** from **最近拦截结果**. The original `ascend_container_guard_info` retains the historical view. To revert, restore the dashboard before reverting the exporters.
+
+If a Docker query fails, the exporter shows the last confirmed matches as **待核实** until a successful refresh. The cache is in memory. After a cold start, the live table stays empty until the first successful Docker query. Check the Docker read metric before interpreting an empty table.
+
+Run `python tools/check.py` from the repository root. The A3 overlay checks use separate interpreters, temporary databases and mock roster and Docker responses for both sites. Install Node.js to exercise card formatting.
