@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 import secrets
 import time
 
+from agent_url import agent_url
 from control_common import ControlError, audit, parse_browser_payload
 from queue_store import QueueStore
 from queue_processes import QueueProcesses
@@ -35,7 +36,7 @@ def install_queue(app,config,read_identity,admin_identity,agent_override=None):
     async def agent(node,path,data=None):
         if node not in config['nodes']: raise ControlError(400,'未知主机')
         if agent_override: return await agent_override(node,path,data)
-        async with app['http'].request('GET' if data is None else 'POST',config['nodes'][node]['url']+path,
+        async with app['http'].request('GET' if data is None else 'POST',agent_url(config['nodes'][node], path),
                                        json=data,ssl=app['tls'],allow_redirects=False,auto_decompress=True) as response:
             result=await response.json()
             if response.status!=200: raise ControlError(response.status,result.get('message','主机状态暂不可用'))
