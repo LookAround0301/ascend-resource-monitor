@@ -8,6 +8,12 @@ These files record the tested A3 queue integrations. They are site-specific snap
 - The three-miss rule starts counting existing reservations from the migration baseline rather than canceling based on earlier misses. Group violation alerts require an active reservation; repeated extensions notify from the second extension. Test and verify actual messaging delivery per environment.
 - Test fixtures operate on temporary databases and mock messaging; never run mutation tests on production data.
 
+## Capacity cards and local storage
+
+Both A3 dashboards show usage and available space for each node's `/home` and one card each for `/mnt/share`, `/mnt/data_all` and `/mnt/weight`. The central server's `/mnt/data1` stores the monitoring data. It has no dashboard card or disk alert.
+
+Run `python disk_dashboard.py overview.json overview.capacity.json` in a private work directory with the script and a copy of the site dashboard. Review the rendered file before replacing the provisioned dashboard. See [A3 storage and dashboard deployment](storage.md) for the supported layouts, upgrade checks, systemd drop-ins and rollback.
+
 ## Separate personnel service on 139/140
 
 The 140 overlay has two host services. The non-login account `am-roster139140` owns the personnel directory and runs `roster_agent.py`. The workload service reads that directory through a read-only mount. Both use the existing `guard.owners_file`. The administrator page and queue use the same dedicated mTLS URL for `/roster` and `/roster/remove`. Existing workload URLs still serve the guard switch, container-specific exemptions, process queries and manual controls. An unavailable personnel service blocks whitelist checks. No request falls back to a privileged writer.

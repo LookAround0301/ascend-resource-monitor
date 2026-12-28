@@ -17,7 +17,7 @@ class SiteReservationTests(unittest.TestCase):
                 if os.environ.get('PYTHONPATH'):
                     paths.append(os.environ['PYTHONPATH'])
                 env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths), A3_TEST_SITE=site)
-                modules = ['test_reservations', 'test_monitor_view']
+                modules = ['test_reservations', 'test_monitor_view', 'test_disk_view']
                 if site == '140':
                     modules.append('test_roster_split')
                 subprocess.run([sys.executable, '-m', 'unittest', '-v', *modules],
